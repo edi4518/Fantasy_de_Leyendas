@@ -5,6 +5,7 @@ autenticación de mánagers y verificación de estado del servicio.
 """
 
 import base64
+import logging
 import os
 import time
 import unicodedata
@@ -35,15 +36,17 @@ from sqlalchemy.orm import Session
 # Configuración central y base de datos
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import resolve_authenticated_user
+from app.core.security import get_current_user
 from app.models.player import Player
 from app.models.user import User
 from app.models.squad import UserPlayer, Plantilla, PlantillaJugador
 from app.models.match import Partido, EventoPartido
 
 # Routers de la aplicación
-from app.api.routes import players, matches, analytics, squads, ranking
+from app.api.routes import players, matches, analytics, squads, ranking, admin
 from app.api.routes.auth import router as auth_router
+
+logger = logging.getLogger("app.main")
 
 # Inicialización de la aplicación FastAPI
 app = FastAPI(
@@ -116,7 +119,8 @@ async def configure_html_route_cache(request: Request, call_next):
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    """Manejador global de excepciones para garantizar que siempre se devuelva JSON válido con cabeceras CORS."""
+    """Manejador global de excepciones: registra el error en servidor y devuelve respuesta genérica sin detalles internos."""
+    logger.exception("Error interno no controlado en %s %s", request.method, request.url.path)
     origin = request.headers.get("origin", "*")
     headers = {
         "Access-Control-Allow-Origin": origin,
@@ -124,7 +128,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     }
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Error interno en el servidor: {str(exc)}"},
+        content={"detail": "Error interno en el servidor."},
         headers=headers,
     )
 
@@ -146,6 +150,7 @@ app.include_router(ranking.router, prefix="/api/ranking", tags=["Ranking"])
 app.include_router(matches.router, prefix="/api/matches", tags=["Matches"])
 app.include_router(players.router, prefix="/api/players", tags=["Players"])
 app.include_router(analytics.router, prefix="/api/analytics", tags=["Analytics"])
+app.include_router(admin.router, prefix="/api/admin", tags=["Admin"])
 
 # 4. Configuración de imágenes en Supabase para jugadores
 SUPABASE_STORAGE_URL = os.getenv(
@@ -164,14 +169,18 @@ def slugify(text: str) -> str:
 
 
 @app.get("/api/me", tags=["Manager Profile"])
-def get_current_manager_profile(request: Request, db: Session = Depends(get_db)):
+def get_current_manager_profile(
+    request: Request,
+    user_id: Optional[int] = Query(None),
+    current_user: User = Depends(get_current_user),
+):
     """Retorna los datos de perfil y club del mánager autenticado desde la base de datos."""
-    user = resolve_authenticated_user(request, db, allow_explicit=False)
-    if not user:
+    if user_id is not None and user_id != current_user.id:
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="No autenticado",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No tienes permisos para consultar el perfil de otro usuario.",
         )
+    user = current_user
 
     full_name = f"{user.nombre} {user.apellido}".strip()
     return {
@@ -213,6 +222,7 @@ def get_current_manager_profile(request: Request, db: Session = Depends(get_db))
 
 
 class UpdateProfileRequest(BaseModel):
+    user_id: Optional[int] = None
     first_name: Optional[str] = None
     last_name: Optional[str] = None
     team_name: Optional[str] = None
@@ -226,15 +236,16 @@ class UpdateProfileRequest(BaseModel):
 def update_current_manager_profile(
     payload: UpdateProfileRequest,
     request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Actualiza el nombre, apellido, nombre del equipo y avatar del mánager en la tabla 'users' de MySQL."""
-    user = resolve_authenticated_user(request, db, allow_explicit=False)
-    if not user:
+    if payload.user_id is not None and payload.user_id != current_user.id:
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="No autenticado",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No tienes permisos para modificar el perfil de otro usuario.",
         )
+    user = current_user
 
     if payload.first_name is not None and payload.first_name.strip():
         user.nombre = payload.first_name.strip()
@@ -243,7 +254,18 @@ def update_current_manager_profile(
     if payload.team_name is not None and payload.team_name.strip():
         user.team_name = payload.team_name.strip()
     if payload.email is not None and payload.email.strip():
-        user.email = payload.email.strip().lower()
+        normalized_email = payload.email.strip().lower()
+        existing_email_owner = (
+            db.query(User)
+            .filter(User.email == normalized_email, User.id != user.id)
+            .first()
+        )
+        if existing_email_owner:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="El correo electrónico ya está registrado por otro usuario.",
+            )
+        user.email = normalized_email
     if payload.avatar_url is not None and payload.avatar_url.strip():
         raw_avatar = payload.avatar_url.strip()
         if raw_avatar.startswith("data:image/") and "," in raw_avatar:

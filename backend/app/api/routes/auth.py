@@ -12,7 +12,7 @@ import bcrypt
 import httpx
 
 from app.core.database import get_db
-from app.core.security import create_access_token
+from app.core.security import create_access_token, require_admin_user
 from app.models.user import User
 from app.models.squad import Plantilla
 
@@ -312,9 +312,10 @@ async def google_auth(payload: GoogleAuthRequest, db: Session = Depends(get_db))
                 if resp_user.status_code == 200:
                     token_data = resp_user.json()
     except Exception as e:
+        logger.warning("Fallo al contactar servidores de Google OAuth: %s", type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"No se pudo conectar con los servidores de autenticación de Google: {str(e)}",
+            detail="No se pudo conectar con los servidores de autenticación de Google.",
         )
 
     if not token_data:
@@ -448,8 +449,11 @@ async def google_auth(payload: GoogleAuthRequest, db: Session = Depends(get_db))
 # 4. Endpoint: Listar usuarios registrados (Verificación de Base de Datos)
 # ============================================================================
 @router.get("/users", status_code=status.HTTP_200_OK)
-def list_registered_users(db: Session = Depends(get_db)):
-    """Devuelve la lista de mánagers registrados en la tabla 'users'."""
+def list_registered_users(
+    _admin: User = Depends(require_admin_user),
+    db: Session = Depends(get_db),
+):
+    """Devuelve la lista de mánagers registrados en la tabla 'users' (solo administradores)."""
     users = db.query(User).order_by(User.id.desc()).all()
     return {
         "count": len(users),

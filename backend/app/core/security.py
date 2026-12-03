@@ -252,3 +252,16 @@ def get_current_user(request: Request, db: Session = Depends(get_db)):
             headers={"WWW-Authenticate": "Bearer"},
         )
     return user
+
+
+def require_admin_user(current_user=Depends(get_current_user)):
+    """
+    Dependencia FastAPI que exige un usuario autenticado con rol administrador.
+    Lanza 403 Forbidden si el usuario autenticado no posee rol 'admin'.
+    """
+    if (getattr(current_user, "rol", None) or "").strip().lower() != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso restringido a administradores.",
+        )
+    return current_user
