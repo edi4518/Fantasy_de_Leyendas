@@ -219,15 +219,17 @@ def test_record_match_server_authoritative_updates_only_authenticated_user_not_r
         assert user_b.partidos_jugados == 0
         assert user_b.derrotas == 0
 
-        # Energía de A calculada desde slots oficiales de BD
+        # Energía de A calculada con fórmula unificada BE-09 desde slots/minutos en BD
+        # (POR fisico=85 90' -> -5.8 => 74; DEL fisico=85 90' -> -18.1 => 62; suplente 0' -> +39.7 => 100)
         ups_a = {
             up.player_id: up
             for up in db.query(UserPlayer).filter(UserPlayer.user_id == user_a_id).all()
         }
-        assert ups_a[1].energia == 65   # titular: 80 - 15
-        assert ups_a[6].energia == 65   # titular: 80 - 15
+        assert ups_a[1].energia == 74
+        assert ups_a[6].energia == 62
         assert ups_a[6].goles_club == 1 # Pelé metió gol en simulación server-side
-        assert ups_a[7].energia == 100  # suplente: min(100, 80 + 25)
+        assert ups_a[7].energia == 100
+        assert len(data["player_energies"]) == 10
     finally:
         db.close()
 
@@ -371,7 +373,7 @@ def test_idempotent_retry_does_not_duplicate_match_or_reapply_elo_and_energy(mat
         assert user_a.elo_rating == 1025
         assert user_a.partidos_jugados == 1
         starter_up = db.query(UserPlayer).filter(UserPlayer.user_id == user_a_id, UserPlayer.player_id == 1).first()
-        assert starter_up.energia == 75  # 90 - 15 (una sola vez, no 60)
+        assert starter_up.energia == 84  # POR fisico=85 90': 90 - 5.8 = 84 (una sola vez, no 78)
     finally:
         db.close()
 

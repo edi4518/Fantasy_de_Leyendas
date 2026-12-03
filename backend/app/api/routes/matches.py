@@ -25,6 +25,7 @@ from app.models.player import Player
 from app.models.squad import Plantilla, PlantillaJugador, UserPlayer
 from app.models.user import User
 from app.services.simulation_service import SimulationService
+from app.services.stamina_service import calculate_energy_change
 
 logger = logging.getLogger("app.matches")
 router = APIRouter()
@@ -275,13 +276,14 @@ def _load_user_active_squad_from_db(
     if len(starter_rows) < 6:
         return plantilla, None, [], []
 
-    def _to_sim_player(p: Player) -> Dict[str, Any]:
+    def _to_sim_player(p: Player, up: UserPlayer) -> Dict[str, Any]:
         return {
             "id": p.id,
             "name": p.nombre,
             "nombre": p.nombre,
             "role": p.posicion_base,
             "posicion_base": p.posicion_base,
+            "energia": int(up.energia if up.energia is not None else 100),
             "rating_general": int(p.rating_general or p.media_juego or 75),
             "media_juego": int(p.media_juego or p.rating_general or 75),
             "rating_ataque": int(p.rating_ataque or 70),
@@ -292,8 +294,8 @@ def _load_user_active_squad_from_db(
             "rating_palmares": int(p.rating_palmares or 70),
         }
 
-    ordered_players = [_to_sim_player(r[2]) for r in starter_rows] + [
-        _to_sim_player(r[2]) for r in bench_rows
+    ordered_players = [_to_sim_player(r[2], r[1]) for r in starter_rows] + [
+        _to_sim_player(r[2], r[1]) for r in bench_rows
     ]
     squad_dict = {
         "name": target_user.team_name or plantilla.nombre or "Tu Equipo",
@@ -392,6 +394,7 @@ def _build_record_response(
     previous_rank: Optional[int],
     current_rank: Optional[int],
     is_replay: bool = False,
+    player_energies: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     if partido.resultado == "local":
         res_label = "VICTORIA"
@@ -429,6 +432,7 @@ def _build_record_response(
             "matchRating": partido.mvp_rating,
             "isRival": partido.mvp_equipo == "visitante",
         } if partido.mvp_nombre else None,
+        "player_energies": player_energies if player_energies is not None else [],
         "record": {
             "partidos_jugados": user.partidos_jugados,
             "victorias": user.victorias,
@@ -615,34 +619,81 @@ def record_finished_match(
         current_user.goles_favor = (current_user.goles_favor or 0) + home_score
         current_user.goles_contra = (current_user.goles_contra or 0) + away_score
 
-        # Actualizar energía y estadísticas de club desde los slots oficiales en BD
+        # Actualizar energía (BE-09: fórmula unificada con minutes_played reales) y estadísticas de club
+        home_minutes_list = (sim_result.get("minutes_played") or {}).get("home") or []
+        minutes_by_pid: Dict[int, int] = {}
+        role_by_pid: Dict[int, str] = {}
+        for m_entry in home_minutes_list:
+            m_pid = m_entry.get("id")
+            if m_pid is not None:
+                minutes_by_pid[int(m_pid)] = int(m_entry.get("minutes_played") or 0)
+                if m_entry.get("role"):
+                    role_by_pid[int(m_pid)] = str(m_entry["role"])
+
+        sim_player_meta_by_pid = {
+            int(p["id"]): p for p in (home_squad_db.get("players") or []) if p.get("id") is not None
+        }
         mvp_pid = player_id_by_name.get(mvp_name.lower()) if (mvp_name and mvp_side == "local") else None
-        for up in starter_ups:
-            cur_energy = int(up.energia if up.energia is not None else 100)
-            up.energia = max(0, cur_energy - 15)
-            up.partidos_club = (up.partidos_club or 0) + 1
-            up.goles_club = (up.goles_club or 0) + home_goals_by_pid.get(up.player_id, 0)
-            if away_score == 0:
-                up.vallas_invictas_club = (up.vallas_invictas_club or 0) + 1
-            if mvp_pid and up.player_id == mvp_pid:
-                up.mvps_club = (up.mvps_club or 0) + 1
+        starter_pid_set = {up.player_id for up in starter_ups}
+        player_energies_out: List[Dict[str, Any]] = []
 
-        for up in bench_ups:
-            cur_energy = int(up.energia if up.energia is not None else 100)
-            up.energia = min(100, cur_energy + 25)
+        for up in starter_ups + bench_ups:
+            meta = sim_player_meta_by_pid.get(up.player_id, {})
+            if up.player_id in minutes_by_pid:
+                mins_played = minutes_by_pid[up.player_id]
+            else:
+                mins_played = 90 if up.player_id in starter_pid_set else 0
 
-        # Recuperación de jugadores vendidos en descanso fuera del club
+            role = role_by_pid.get(up.player_id) or meta.get("role") or meta.get("posicion_base") or "MC"
+            fisico = meta.get("rating_fisico", 75)
+
+            energy_res = calculate_energy_change(
+                current_energy=up.energia,
+                minutes_played=mins_played,
+                role=role,
+                rating_fisico=fisico,
+            )
+            up.energia = energy_res.energia_final
+            player_energies_out.append(
+                {
+                    "player_id": up.player_id,
+                    "minutes_played": energy_res.minutos_jugados,
+                    "energia_anterior": energy_res.energia_anterior,
+                    "energia_final": energy_res.energia_final,
+                    "cambio_neto": energy_res.cambio_neto,
+                }
+            )
+
+            if mins_played > 0:
+                up.partidos_club = (up.partidos_club or 0) + 1
+                up.goles_club = (up.goles_club or 0) + home_goals_by_pid.get(up.player_id, 0)
+                if away_score == 0:
+                    up.vallas_invictas_club = (up.vallas_invictas_club or 0) + 1
+                if mvp_pid and up.player_id == mvp_pid:
+                    up.mvps_club = (up.mvps_club or 0) + 1
+
+        # Recuperación unificada de jugadores vendidos en descanso fuera del club (0 minutos jugados)
         sold_players = (
             db.query(UserPlayer)
             .filter(UserPlayer.user_id == current_user.id, UserPlayer.en_club == False)  # noqa: E712
             .all()
         )
-        for sp in sold_players:
-            if (sp.partidos_cooldown or 0) > 0:
-                sp.partidos_cooldown = max(0, int(sp.partidos_cooldown) - 1)
-            cur_e = int(sp.energia if sp.energia is not None else 100)
-            if cur_e < 100:
-                sp.energia = min(100, cur_e + 25)
+        if sold_players:
+            sold_pids = [sp.player_id for sp in sold_players]
+            sold_catalog = {
+                p.id: p for p in db.query(Player).filter(Player.id.in_(sold_pids)).all()
+            }
+            for sp in sold_players:
+                if (sp.partidos_cooldown or 0) > 0:
+                    sp.partidos_cooldown = max(0, int(sp.partidos_cooldown) - 1)
+                p_obj = sold_catalog.get(sp.player_id)
+                sp_energy = calculate_energy_change(
+                    current_energy=sp.energia,
+                    minutes_played=0,
+                    role=p_obj.posicion_base if p_obj else "MC",
+                    rating_fisico=p_obj.rating_fisico if p_obj else 75,
+                )
+                sp.energia = sp_energy.energia_final
 
         db.commit()
     except IntegrityError:
@@ -680,6 +731,7 @@ def record_finished_match(
         previous_rank=previous_rank,
         current_rank=current_rank,
         is_replay=False,
+        player_energies=player_energies_out,
     )
 
 
