@@ -1,5 +1,6 @@
 import json
-from typing import List, Union
+import os
+from typing import List, Optional, Union
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -9,12 +10,20 @@ class Settings(BaseSettings):
 
     PROJECT_NAME: str = "Fantasy de Leyendas API"
     APP_ENV: str = "development"
+    JWT_SECRET: Optional[str] = None
+    SECRET_KEY: Optional[str] = None
     DATABASE_URL: str = "mysql+pymysql://root:@localhost:3306/fantasy_leyendas"
     CORS_ORIGINS: List[str] = [
         "http://localhost:5500",
         "http://127.0.0.1:5500",
         "http://localhost:3000",
     ]
+
+    def is_production(self) -> bool:
+        """Determina si la aplicación se ejecuta en entorno productivo."""
+        app_env = (self.APP_ENV or "").strip().lower()
+        vercel_env = (os.getenv("VERCEL_ENV") or "").strip().lower()
+        return app_env in {"production", "prod"} or vercel_env == "production"
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
