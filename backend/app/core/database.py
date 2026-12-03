@@ -1,7 +1,7 @@
 import os
 import csv
 import logging
-from typing import Generator
+from typing import Generator, Optional
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, sessionmaker, Session
 from app.core.config import settings
@@ -11,24 +11,61 @@ logger = logging.getLogger("app.database")
 Base = declarative_base()
 
 
-def create_db_engine():
-    """Intenta conectar a MySQL / TiDB Cloud / PostgreSQL (Supabase) según settings.DATABASE_URL.
-    Si la BD remota o local no responde, realiza un fallback automático a SQLite local.
+def is_production_db_env(
+    app_env: Optional[str] = None,
+    vercel_env: Optional[str] = None,
+) -> bool:
+    """Determina si la capa de persistencia corre en entorno productivo."""
+    resolved_app = (
+        app_env if app_env is not None else (os.getenv("APP_ENV") or settings.APP_ENV or "")
+    ).strip().lower()
+    resolved_vercel = (
+        vercel_env if vercel_env is not None else (os.getenv("VERCEL_ENV") or "")
+    ).strip().lower()
+    return resolved_app in {"production", "prod"} or resolved_vercel == "production"
+
+
+def create_db_engine(
+    db_url: Optional[str] = None,
+    production: Optional[bool] = None,
+):
     """
-    db_url = settings.DATABASE_URL.strip()
-    if db_url.startswith("postgres://"):
-        db_url = db_url.replace("postgres://", "postgresql://", 1)
+    Crea el engine SQLAlchemy para DATABASE_URL.
+    - En producción (fail-closed): rechaza DATABASE_URL vacía o SQLite y falla explícitamente
+      con RuntimeError si no puede conectar, sin fallback silencioso a SQLite.
+    - En desarrollo/testing: permite SQLite explícito o fallback local controlado si MySQL no responde.
+    """
+    is_prod = is_production_db_env() if production is None else production
+    resolved_url = (
+        db_url if db_url is not None else (os.getenv("DATABASE_URL") or settings.DATABASE_URL or "")
+    ).strip()
+
+    if resolved_url.startswith("postgres://"):
+        resolved_url = resolved_url.replace("postgres://", "postgresql://", 1)
+
+    if is_prod:
+        if not resolved_url:
+            raise RuntimeError(
+                "Configuración de base de datos inválida: DATABASE_URL es obligatoria en producción."
+            )
+        if resolved_url.lower().startswith("sqlite"):
+            raise RuntimeError(
+                "Configuración de base de datos inválida: SQLite no está permitido en producción."
+            )
+
+    if resolved_url.lower().startswith("sqlite"):
+        return create_engine(resolved_url, connect_args={"check_same_thread": False})
 
     try:
         connect_args = {}
-        if "mysql" in db_url:
+        if "mysql" in resolved_url:
             connect_args["connect_timeout"] = 5
-            if "tidbcloud.com" in db_url or "ssl=" in db_url:
+            if "tidbcloud.com" in resolved_url or "ssl=" in resolved_url:
                 connect_args["ssl"] = {"check_hostname": False}
 
-        # Ejecutar CREATE DATABASE IF NOT EXISTS fantasy_leyendas tanto en MySQL local como en TiDB Cloud
-        if "mysql" in db_url and "/fantasy_leyendas" in db_url:
-            base_mysql_url = db_url.rsplit("/fantasy_leyendas", 1)[0]
+        # Ejecutar CREATE DATABASE IF NOT EXISTS solo en entornos no productivos
+        if not is_prod and "mysql" in resolved_url and "/fantasy_leyendas" in resolved_url:
+            base_mysql_url = resolved_url.rsplit("/fantasy_leyendas", 1)[0]
             if "tidbcloud.com" in base_mysql_url:
                 base_mysql_url = f"{base_mysql_url}/test"
             temp_eng = create_engine(base_mysql_url, connect_args=connect_args)
@@ -43,19 +80,30 @@ def create_db_engine():
             temp_eng.dispose()
 
         eng = create_engine(
-            db_url,
+            resolved_url,
             pool_pre_ping=True,
             pool_recycle=300,
-            connect_args=connect_args
+            connect_args=connect_args,
         )
         with eng.connect() as conn:
             conn.execute(text("SELECT 1"))
         logger.info("Conexión exitosa a la base de datos configurada en DATABASE_URL")
         return eng
     except Exception as e:
+        if is_prod:
+            logger.error(
+                "Fallo crítico conectando a la base de datos en producción (%s). "
+                "Fallback a SQLite deshabilitado.",
+                type(e).__name__,
+            )
+            raise RuntimeError(
+                "No se pudo conectar a la base de datos configurada en producción."
+            ) from None
+
         logger.warning(
-            f"No se pudo conectar a MySQL en localhost ({e}). "
-            "Activando fallback automático a SQLite local."
+            "No se pudo conectar a la base configurada en desarrollo (%s). "
+            "Activando fallback a SQLite local.",
+            type(e).__name__,
         )
         sqlite_file = os.path.abspath(
             os.path.join(os.path.dirname(__file__), "..", "..", "fantasy_leyendas.db")
@@ -488,8 +536,9 @@ def seed_database_if_needed():
         logger.error(f"Error al sembrar base de datos: {e}")
 
 
-# Ejecutar siembra inicial si es necesario
-seed_database_if_needed()
+# Ejecutar siembra/DDL inicial únicamente en entornos no productivos y fuera de ejecuciones de Alembic
+if not is_production_db_env() and os.getenv("ALEMBIC_RUNNING") != "1":
+    seed_database_if_needed()
 
 
 def get_db() -> Generator[Session, None, None]:

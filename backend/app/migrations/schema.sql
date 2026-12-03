@@ -100,7 +100,7 @@ CREATE TABLE players (
     rating_palmares INT NOT NULL DEFAULT 0,
 
     -- Economía y Valoración General
-    precio DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+    precio DECIMAL(10,2) NOT NULL DEFAULT 0.00,
     rating_general INT NOT NULL DEFAULT 0,
     media_juego INT NOT NULL DEFAULT 0,
 
@@ -116,7 +116,7 @@ CREATE TABLE user_players (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     user_id INT UNSIGNED NOT NULL,
     player_id INT NOT NULL,
-    precio_compra DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+    precio_compra DECIMAL(10,2) NOT NULL DEFAULT 0.00,
 
     -- Estado físico y rendimiento acumulado en el club del mánager
     energia TINYINT UNSIGNED NOT NULL DEFAULT 100,
@@ -142,7 +142,7 @@ CREATE TABLE plantillas (
     user_id INT UNSIGNED NOT NULL,
     nombre VARCHAR(50) NOT NULL DEFAULT 'Mi Alineación Principal',
     formacion VARCHAR(10) NOT NULL DEFAULT '1-2-2-1',
-    costo_total DECIMAL(6,2) NOT NULL DEFAULT 0.00,
+    costo_total DECIMAL(10,2) NOT NULL DEFAULT 0.00,
     es_activa BOOLEAN DEFAULT TRUE,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,

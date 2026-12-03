@@ -1,4 +1,5 @@
-from sqlalchemy import Column, Integer, String, Float, Date, DateTime, Boolean, Text, func
+from decimal import Decimal
+from sqlalchemy import Column, Integer, String, Numeric, Date, DateTime, Boolean, Text, func
 from app.core.database import Base
 
 
@@ -19,7 +20,7 @@ class User(Base):
     photo_url = Column(Text, nullable=True)
 
     # Economía y Competitivo
-    presupuesto = Column(Float, nullable=False, default=150.00)
+    presupuesto = Column(Numeric(10, 2), nullable=False, default=Decimal("150.00"))
     elo_rating = Column(Integer, nullable=False, default=1000, index=True)
     partidos_jugados = Column(Integer, nullable=False, default=0)
     victorias = Column(Integer, nullable=False, default=0)

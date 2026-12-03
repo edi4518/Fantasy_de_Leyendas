@@ -1,4 +1,5 @@
-from sqlalchemy import Column, Integer, String, Float, Enum
+from decimal import Decimal
+from sqlalchemy import Column, Integer, String, Float, Numeric, Enum
 from app.core.database import Base
 
 
@@ -67,7 +68,7 @@ class Player(Base):
     rating_palmares = Column(Integer, nullable=False, default=0)
 
     # Economía y Ratings del juego
-    precio = Column(Float, nullable=False, default=0.0, index=True)
+    precio = Column(Numeric(10, 2), nullable=False, default=Decimal("0.00"), index=True)
     rating_general = Column(Integer, nullable=False, default=0)
     media_juego = Column(Integer, nullable=False, default=0, index=True)
 

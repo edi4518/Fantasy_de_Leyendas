@@ -1,4 +1,5 @@
-from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, ForeignKey, UniqueConstraint, func
+from decimal import Decimal
+from sqlalchemy import Column, Integer, String, Float, Numeric, Boolean, DateTime, ForeignKey, UniqueConstraint, func
 from app.core.database import Base
 
 
@@ -13,7 +14,7 @@ class UserPlayer(Base):
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     player_id = Column(Integer, ForeignKey("players.id", ondelete="RESTRICT"), nullable=False)
-    precio_compra = Column(Float, nullable=False, default=0.00)
+    precio_compra = Column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
 
     # Estado físico (Stamina) y estadísticas acumuladas en el club del usuario
     energia = Column(Integer, nullable=False, default=100)
@@ -40,7 +41,7 @@ class Plantilla(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     nombre = Column(String(50), nullable=False, default="Mi Alineación Principal")
     formacion = Column(String(10), nullable=False, default="1-2-2-1")
-    costo_total = Column(Float, nullable=False, default=0.00)
+    costo_total = Column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
     es_activa = Column(Boolean, default=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
