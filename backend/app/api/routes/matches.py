@@ -19,11 +19,17 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import get_current_user
-from app.api.routes.ranking import get_user_rank, invalidate_leaderboard_cache
 from app.models.match import EventoPartido, Partido
 from app.models.player import Player
 from app.models.squad import Plantilla, PlantillaJugador, UserPlayer
 from app.models.user import User
+from app.services.ranking_service import (
+    compute_rank_movement,
+    default_elo_delta_for_result,
+    get_user_rank,
+    invalidate_leaderboard_cache,
+    ranking_service,
+)
 from app.services.simulation_service import SimulationService
 from app.services.stamina_service import calculate_energy_change
 
@@ -403,12 +409,7 @@ def _build_record_response(
     else:
         res_label = "DERROTA"
 
-    rank_movement = "same"
-    if previous_rank is not None and current_rank is not None:
-        if current_rank < previous_rank:
-            rank_movement = "up"
-        elif current_rank > previous_rank:
-            rank_movement = "down"
+    rank_movement = compute_rank_movement(previous_rank, current_rank)
 
     return {
         "status": "recorded",
@@ -507,15 +508,12 @@ def record_finished_match(
     home_score = int(sim_result["home_team"]["score"])
     away_score = int(sim_result["away_team"]["score"])
 
-    if home_score > away_score:
-        res_enum = "local"
-        elo_var_local = 25
-    elif home_score == away_score:
-        res_enum = "empate"
-        elo_var_local = 5
-    else:
-        res_enum = "visitante"
-        elo_var_local = -15
+    # BE-10: Cálculo centralizado y auditable de ELO vía ranking_service
+    elo_calc = ranking_service.calculate_match_elo(
+        current_user.elo_rating, home_score, away_score
+    )
+    res_enum = elo_calc.resultado_enum
+    elo_var_local = elo_calc.variacion_elo
 
     # BE-05: No alterar ELO ni récord de terceros en retos asíncronos
     elo_var_visitante = 0
@@ -606,18 +604,8 @@ def record_finished_match(
                 )
             )
 
-        # Actualizar récord competitivo y ELO únicamente del participante autenticado (current_user)
-        current_elo = current_user.elo_rating if current_user.elo_rating is not None else 1000
-        current_user.elo_rating = max(0, current_elo + elo_var_local)
-        current_user.partidos_jugados = (current_user.partidos_jugados or 0) + 1
-        if res_enum == "local":
-            current_user.victorias = (current_user.victorias or 0) + 1
-        elif res_enum == "empate":
-            current_user.empates = (current_user.empates or 0) + 1
-        else:
-            current_user.derrotas = (current_user.derrotas or 0) + 1
-        current_user.goles_favor = (current_user.goles_favor or 0) + home_score
-        current_user.goles_contra = (current_user.goles_contra or 0) + away_score
+        # Actualizar récord competitivo y ELO únicamente del participante autenticado vía ranking_service (BE-10)
+        ranking_service.apply_match_result_to_user(current_user, home_score, away_score)
 
         # Actualizar energía (BE-09: fórmula unificada con minutes_played reales) y estadísticas de club
         home_minutes_list = (sim_result.get("minutes_played") or {}).get("home") or []
@@ -768,25 +756,15 @@ def simulate_match(
     home_score = sim_result["home_team"]["score"]
     away_score = sim_result["away_team"]["score"]
 
-    if home_score > away_score:
-        res_type = "VICTORIA"
-        pts = 25
-        elo_var = 25
-    elif home_score == away_score:
-        res_type = "EMPATE"
-        pts = 5
-        elo_var = 5
-    else:
-        res_type = "DERROTA"
-        pts = -15
-        elo_var = -15
-
+    elo_calc = ranking_service.calculate_match_elo(
+        current_user.elo_rating, home_score, away_score
+    )
     mvp_name, _, _, _ = _compute_server_mvp(sim_result, home_squad_db, away_squad_db)
 
     sim_result["summary"] = {
-        "result_type": res_type,
-        "points_gained": pts,
-        "elo_variation": elo_var,
+        "result_type": elo_calc.resultado_label,
+        "points_gained": elo_calc.variacion_elo,
+        "elo_variation": elo_calc.variacion_elo,
         "mvp": mvp_name,
     }
     return sim_result
@@ -902,15 +880,17 @@ def get_match_history(
         if p.resultado == "local":
             res_label = "VICTORIA"
             res_type = "win"
-            pts = p.variacion_elo_local if p.variacion_elo_local is not None else 25
         elif p.resultado == "empate":
             res_label = "EMPATE"
             res_type = "draw"
-            pts = p.variacion_elo_local if p.variacion_elo_local is not None else 5
         else:
             res_label = "DERROTA"
             res_type = "loss"
-            pts = p.variacion_elo_local if p.variacion_elo_local is not None else -15
+        pts = (
+            p.variacion_elo_local
+            if p.variacion_elo_local is not None
+            else default_elo_delta_for_result(p.resultado)
+        )
 
         serialized_events = [
             {
