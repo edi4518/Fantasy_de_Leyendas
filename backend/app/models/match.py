@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, func
+from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, UniqueConstraint, func
 from app.core.database import Base
 
 
@@ -6,8 +6,12 @@ class Partido(Base):
     """Modelo ORM que mapea la tabla 'partidos' (Encuentros PvP o vs IA con MVP y estadísticas detalladas)."""
 
     __tablename__ = "partidos"
+    __table_args__ = (
+        UniqueConstraint("local_user_id", "idempotency_key", name="uk_partido_user_idempotency"),
+    )
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    idempotency_key = Column(String(128), nullable=True, index=True)
     local_user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     visitante_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     nombre_visitante_ia = Column(String(100), nullable=True, default="Leyendas Rival")

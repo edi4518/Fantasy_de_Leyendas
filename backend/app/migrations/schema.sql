@@ -210,12 +210,14 @@ CREATE TABLE partidos (
     rojas_visitante TINYINT UNSIGNED NOT NULL DEFAULT 0,
 
     seed_simulacion INT NULL,
+    idempotency_key VARCHAR(128) NULL,
     fecha_partido TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 
     FOREIGN KEY (local_user_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (visitante_user_id) REFERENCES users(id) ON DELETE SET NULL,
     FOREIGN KEY (plantilla_local_id) REFERENCES plantillas(id) ON DELETE RESTRICT,
     FOREIGN KEY (plantilla_visitante_id) REFERENCES plantillas(id) ON DELETE SET NULL,
+    UNIQUE KEY uk_partido_user_idempotency (local_user_id, idempotency_key),
     INDEX idx_partidos_local (local_user_id),
     INDEX idx_partidos_visitante (visitante_user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci AUTO_ID_CACHE = 1;

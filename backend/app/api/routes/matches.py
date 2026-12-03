@@ -1,10 +1,11 @@
 """
 Rutas de simulación e historial de partidos en MySQL (tablas 'partidos' y 'eventos_partido').
-Persiste formaciones, MVP del encuentro, estadísticas cara a cara (posesión, tiros, atajadas, tarjetas),
-timeline de eventos con equipo ('local'/'visitante'), récords competitivos en 'users' y rendimiento en 'user_players'.
+Flujo 100% server-authoritative: el backend obtiene plantillas desde la BD, ejecuta la simulación,
+valida rivales sin alterar ELO de terceros, garantiza idempotencia y persiste en transacción atómica.
 """
 
 import json
+import logging
 import os
 import random
 import threading
@@ -12,17 +13,20 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel
+from sqlalchemy import inspect as sa_inspect, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import resolve_authenticated_user
+from app.core.security import get_current_user
 from app.api.routes.ranking import get_user_rank, invalidate_leaderboard_cache
 from app.models.match import EventoPartido, Partido
 from app.models.player import Player
-from app.models.squad import Plantilla, UserPlayer
+from app.models.squad import Plantilla, PlantillaJugador, UserPlayer
 from app.models.user import User
 from app.services.simulation_service import SimulationService
 
+logger = logging.getLogger("app.matches")
 router = APIRouter()
 simulation_service = SimulationService()
 
@@ -37,23 +41,53 @@ if os.path.exists(CPU_TEAMS_PATH):
         with open(CPU_TEAMS_PATH, "r", encoding="utf-8") as f:
             CPU_TEAMS = json.load(f)
     except Exception as e:
-        print(f"[Matches API] Error cargando cpu_teams.json: {e}")
+        logger.warning("[Matches API] Error cargando cpu_teams.json: %s", type(e).__name__)
 
 MATCH_HISTORY_CACHE: List[Dict[str, Any]] = []
+_checked_match_binds: set = set()
+
+
+def _ensure_match_columns(db: Session) -> None:
+    """Garantiza de forma idempotente que la columna idempotency_key exista en 'partidos'."""
+    bind = db.get_bind()
+    bind_key = id(bind)
+    if bind_key in _checked_match_binds:
+        return
+    try:
+        insp = sa_inspect(bind)
+        cols = {c["name"] for c in insp.get_columns("partidos")}
+        if "idempotency_key" not in cols:
+            with bind.begin() as conn:
+                conn.execute(text("ALTER TABLE partidos ADD COLUMN idempotency_key VARCHAR(128) NULL"))
+                try:
+                    conn.execute(
+                        text(
+                            "CREATE UNIQUE INDEX uk_partido_user_idempotency "
+                            "ON partidos (local_user_id, idempotency_key)"
+                        )
+                    )
+                except Exception:
+                    pass
+        _checked_match_binds.add(bind_key)
+    except Exception:
+        _checked_match_binds.add(bind_key)
 
 
 class SimulateRequest(BaseModel):
     home_squad: Optional[Dict[str, Any]] = None
     away_squad: Optional[Dict[str, Any]] = None
     user_id: Optional[int] = None
+    rival_user_id: Optional[int] = None
 
 
 class RecordMatchRequest(BaseModel):
-    rival_name: str = "Leyendas Rival"
-    home_score: int = 0
-    away_score: int = 0
-    formation: Optional[str] = "1-2-2-1"
-    away_formation: Optional[str] = "1-2-2-1"
+    # Campos legacy aceptados como opcionales por compatibilidad con el frontend actual,
+    # pero IGNORADOS por el servidor (la autoridad es la simulación server-side).
+    rival_name: Optional[str] = None
+    home_score: Optional[int] = None
+    away_score: Optional[int] = None
+    formation: Optional[str] = None
+    away_formation: Optional[str] = None
     events: Optional[List[Dict[str, Any]]] = None
     stats: Optional[Dict[str, Any]] = None
     mvp: Optional[Dict[str, Any]] = None
@@ -61,6 +95,7 @@ class RecordMatchRequest(BaseModel):
     player_stats: Optional[Dict[str, Any]] = None
     user_id: Optional[int] = None
     rival_user_id: Optional[int] = None
+    idempotency_key: Optional[str] = None
 
 
 class SimpleRateLimiter:
@@ -94,28 +129,29 @@ _MATCH_RECORD_LIMITER = SimpleRateLimiter(cooldown_seconds=6.0)
 _MATCH_SIMULATE_LIMITER = SimpleRateLimiter(cooldown_seconds=3.0)
 
 
-def _get_client_identifier(request: Request, user: Optional[User] = None) -> str:
-    """Genera un identificador único por usuario autenticado o IP de cliente."""
-    if user and user.id:
-        return f"user_{user.id}"
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        client_ip = forwarded.split(",")[0].strip()
-        return f"ip_{client_ip}"
-    if request.client and request.client.host:
-        return f"ip_{request.client.host}"
-    return "ip_unknown"
+def _assert_owner_or_forbid(requested_user_id: Optional[int], current_user: User) -> None:
+    """Rechaza con 403 cualquier intento de operar sobre recursos de otro usuario."""
+    if requested_user_id is not None and requested_user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No tienes permisos para operar sobre recursos de otro usuario.",
+        )
 
 
-def _resolve_user(
-    request: Request,
-    db: Session,
-    explicit_user_id: Optional[int] = None,
-    allow_explicit: bool = False,
-) -> Optional[User]:
-    return resolve_authenticated_user(
-        request, db, explicit_user_id=explicit_user_id, allow_explicit=allow_explicit
-    )
+def _extract_idempotency_key(request: Request, body_key: Optional[str]) -> Optional[str]:
+    """Obtiene y normaliza la clave de idempotencia desde el header Idempotency-Key o el body."""
+    raw = request.headers.get("Idempotency-Key") or body_key
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 128:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Idempotency-Key excede la longitud máxima permitida (128 caracteres).",
+        )
+    return cleaned
 
 
 def _normalize_event_type(raw_type: str) -> str:
@@ -171,255 +207,198 @@ def _get_random_cpu_squad() -> Dict[str, Any]:
     }
 
 
-@router.post("/record")
-def record_finished_match(
-    payload: RecordMatchRequest,
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    """Guarda en MySQL ('partidos', 'eventos_partido', 'users' y 'user_players') toda la información de un partido finalizado."""
-    # 1. Seguridad: Verificar autenticación del usuario mediante Bearer token
-    user = _resolve_user(request, db, allow_explicit=False)
-
-    # 2. Protección Anti-Spam / Rate Limiting (mínimo 6s entre registros de partidos)
-    rate_key = _get_client_identifier(request, user)
-    allowed, remaining = _MATCH_RECORD_LIMITER.check_and_update(rate_key)
-    if not allowed:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Anti-spam activo: espera {round(remaining, 1)}s antes de registrar otro partido.",
-        )
-
-    if not user:
-        return {"status": "skipped", "reason": "No autenticado"}
-
-    home_score = int(payload.home_score or 0)
-    away_score = int(payload.away_score or 0)
-
-    # 3. Validación de integridad de marcadores (rango permitido 0 a 30 goles)
-    if home_score < 0 or away_score < 0 or home_score > 30 or away_score > 30:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Marcador fuera de los límites permitidos (0-30 goles).",
-        )
-
-    if home_score > away_score:
-        res_enum = "local"
-        res_label = "VICTORIA"
-        elo_var_local = 25
-        elo_var_visitante = -15
-    elif home_score == away_score:
-        res_enum = "empate"
-        res_label = "EMPATE"
-        elo_var_local = 5
-        elo_var_visitante = 5
-    else:
-        res_enum = "visitante"
-        res_label = "DERROTA"
-        elo_var_local = -15
-        elo_var_visitante = 25
-
-    # 1. Resolver o crear plantilla activa del usuario
+def _load_user_active_squad_from_db(
+    target_user: User,
+    db: Session,
+) -> Tuple[Optional[Plantilla], Optional[Dict[str, Any]], List[UserPlayer], List[UserPlayer]]:
+    """
+    Carga la plantilla activa oficial de un usuario directamente desde BD ('plantillas',
+    'plantilla_jugadores', 'user_players', 'players') sin confiar en datos del cliente.
+    Retorna (plantilla, squad_dict, starter_user_players, bench_user_players).
+    """
     plantilla = (
         db.query(Plantilla)
-        .filter(Plantilla.user_id == user.id)
+        .filter(Plantilla.user_id == target_user.id, Plantilla.es_activa == True)  # noqa: E712
         .order_by(Plantilla.id.desc())
         .first()
     )
     if not plantilla:
-        plantilla = Plantilla(
-            user_id=user.id,
-            nombre=user.team_name or "Mi Alineación Principal",
-            formacion=payload.formation or "1-2-2-1",
-            costo_total=0.0,
-            es_activa=True,
-        )
-        db.add(plantilla)
-        db.flush()
+        return None, None, [], []
 
-    # 2. Extraer métricas cara a cara y MVP
-    events_list = payload.events or []
-    stats_obj = payload.stats or {}
-    mvp_obj = payload.mvp or {}
-
-    pos_home = int(stats_obj.get("homePossession") or stats_obj.get("possessionHome") or 50)
-    pos_away = max(0, 100 - pos_home)
-
-    home_saves = sum(1 for e in events_list if e.get("side") == "home" and e.get("type") == "save")
-    away_saves = sum(1 for e in events_list if e.get("side") == "away" and e.get("type") == "save")
-    home_yellows = sum(1 for e in events_list if e.get("side") == "home" and e.get("type") == "yellow-card")
-    away_yellows = sum(1 for e in events_list if e.get("side") == "away" and e.get("type") == "yellow-card")
-    home_reds = sum(1 for e in events_list if e.get("side") == "home" and e.get("type") == "red-card")
-    away_reds = sum(1 for e in events_list if e.get("side") == "away" and e.get("type") == "red-card")
-
-    tiros_local = int(stats_obj.get("homeShots") or stats_obj.get("shotsHome") or (home_score + away_saves + 2))
-    tiros_visitante = int(stats_obj.get("awayShots") or stats_obj.get("shotsAway") or (away_score + home_saves + 2))
-
-    mvp_name = mvp_obj.get("name")
-    mvp_role = mvp_obj.get("role")
-    mvp_rating = float(mvp_obj.get("matchRating")) if mvp_obj.get("matchRating") is not None else None
-    mvp_side = "visitante" if mvp_obj.get("isRival") else "local"
-
-    # 3. Crear registro en 'partidos'
-    partido = Partido(
-        local_user_id=user.id,
-        visitante_user_id=None,
-        nombre_visitante_ia=payload.rival_name or "Leyendas Rival",
-        plantilla_local_id=plantilla.id,
-        plantilla_visitante_id=None,
-        formacion_local=(payload.formation or plantilla.formacion or "1-2-2-1")[:10],
-        formacion_visitante=(payload.away_formation or "1-2-2-1")[:10],
-        goles_local=home_score,
-        goles_visitante=away_score,
-        resultado=res_enum,
-        variacion_elo_local=elo_var_local,
-        variacion_elo_visitante=elo_var_visitante,
-        mvp_nombre=mvp_name,
-        mvp_rol=mvp_role,
-        mvp_rating=mvp_rating,
-        mvp_equipo=mvp_side,
-        posesion_local=pos_home,
-        posesion_visitante=pos_away,
-        tiros_local=tiros_local,
-        tiros_visitante=tiros_visitante,
-        atajadas_local=home_saves,
-        atajadas_visitante=away_saves,
-        amarillas_local=home_yellows,
-        amarillas_visitante=away_yellows,
-        rojas_local=home_reds,
-        rojas_visitante=away_reds,
-    )
-    db.add(partido)
-    db.flush()
-
-    # 4. Insertar timeline en 'eventos_partido'
-    all_players = db.query(Player.id, Player.nombre).all()
-    player_id_by_name = {p.nombre.lower(): p.id for p in all_players if p.nombre}
-
-    for ev in events_list:
-        minute = max(0, min(120, int(ev.get("minute") or ev.get("minuto") or 0)))
-        second = max(0, min(59, int(ev.get("second") or ev.get("segundo") or 0)))
-        ev_type = _normalize_event_type(str(ev.get("type") or ev.get("tipo") or "EVENTO"))
-        side = "visitante" if ev.get("side") == "away" else "local"
-        p_name = str(ev.get("player") or "").strip()
-        detail = str(ev.get("detail") or ev.get("description") or ev.get("text") or "").strip()
-        desc = f"{p_name} - {detail}".strip(" -") or ev_type
-
-        matched_pid = player_id_by_name.get(p_name.lower()) if p_name else None
-        db.add(
-            EventoPartido(
-                partido_id=partido.id,
-                minuto=minute,
-                segundo=second,
-                tipo=ev_type,
-                descripcion=desc[:255],
-                equipo=side,
-                player_id=matched_pid,
-                jugador_nombre=p_name[:120] if p_name else None,
-            )
-        )
-
-    # 5. Actualizar récord competitivo y ELO del mánager en 'users' (respetando 0 sin permitir valores negativos)
-    previous_rank = get_user_rank(db, user.id)
-    current_elo = user.elo_rating if user.elo_rating is not None else 1000
-    user.elo_rating = max(0, current_elo + elo_var_local)
-    user.partidos_jugados = (user.partidos_jugados or 0) + 1
-    if res_enum == "local":
-        user.victorias = (user.victorias or 0) + 1
-    elif res_enum == "empate":
-        user.empates = (user.empates or 0) + 1
-    else:
-        user.derrotas = (user.derrotas or 0) + 1
-    user.goles_favor = (user.goles_favor or 0) + home_score
-    user.goles_contra = (user.goles_contra or 0) + away_score
-
-    # Actualizar récord del rival si es un usuario real registrado
-    if payload.rival_user_id:
-        rival_user = db.query(User).filter(User.id == payload.rival_user_id).first()
-        if rival_user:
-            partido.visitante_user_id = rival_user.id
-            current_rival_elo = rival_user.elo_rating if rival_user.elo_rating is not None else 1000
-            rival_user.elo_rating = max(0, current_rival_elo + elo_var_visitante)
-            rival_user.partidos_jugados = (rival_user.partidos_jugados or 0) + 1
-            if res_enum == "visitante":
-                rival_user.victorias = (rival_user.victorias or 0) + 1
-            elif res_enum == "empate":
-                rival_user.empates = (rival_user.empates or 0) + 1
-            else:
-                rival_user.derrotas = (rival_user.derrotas or 0) + 1
-            rival_user.goles_favor = (rival_user.goles_favor or 0) + away_score
-            rival_user.goles_contra = (rival_user.goles_contra or 0) + home_score
-
-    # 6. Actualizar energía (stamina) y estadísticas en el club dentro de 'user_players'
-    # SEGURIDAD ANTI-CHEAT ABSOLUTA:
-    # La energía es calculada 100% por el servidor a partir del valor previo en la BD.
-    # Se ignora cualquier valor de energía que el cliente intente enviar por request.
-    user_players = db.query(UserPlayer).filter(UserPlayer.user_id == user.id).all()
-    up_by_pid = {up.player_id: up for up in user_players}
-
-    if payload.squad_players:
-        for slot_idx, sp in enumerate(payload.squad_players):
-            if not sp or not isinstance(sp, dict):
-                continue
-            pid = sp.get("id")
-            if pid and int(pid) in up_by_pid:
-                up = up_by_pid[int(pid)]
-                current_db_energy = int(up.energia if up.energia is not None else 100)
-
-                # 1. Los 6 titulares (slots 0..5) se desgastan 15% por disputar el partido:
-                if slot_idx < 6:
-                    up.energia = max(0, current_db_energy - 15)
-                # 2. Los 4 suplentes (slots 6..9) en el banquillo recuperan 25% de energía:
-                else:
-                    up.energia = min(100, current_db_energy + 25)
-
-    if payload.player_stats and isinstance(payload.player_stats, dict):
-        for p_key, st in payload.player_stats.items():
-            if not isinstance(st, dict):
-                continue
-            matched_pid = player_id_by_name.get(p_key.lower().strip())
-            if matched_pid and matched_pid in up_by_pid:
-                up = up_by_pid[matched_pid]
-                up.partidos_club = int(st.get("matchesPlayed") or up.partidos_club or 0)
-                up.goles_club = int(st.get("goals") or up.goles_club or 0)
-                up.vallas_invictas_club = int(st.get("cleanSheets") or up.vallas_invictas_club or 0)
-                up.mvps_club = int(st.get("mvpAwards") or up.mvps_club or 0)
-                if st.get("avgRating") is not None:
-                    try:
-                        raw_r = float(st["avgRating"])
-                        if 4.0 <= raw_r <= 10.0:
-                            up.rating_promedio = raw_r
-                        elif (up.partidos_club or 0) > 0:
-                            from app.api.routes.squads import calculate_realistic_rating
-                            p_obj = db.query(Player).filter(Player.id == matched_pid).first()
-                            base_r = int(p_obj.rating_general or p_obj.media_juego or 75) if p_obj else 75
-                            up.rating_promedio = calculate_realistic_rating(
-                                up.partidos_club or 0,
-                                up.goles_club or 0,
-                                up.mvps_club or 0,
-                                base_r
-                            )
-                    except (ValueError, TypeError):
-                        pass
-
-    # 7. Reducción de cooldown y recuperación física de jugadores vendidos que descansan fuera del club
-    sold_players = (
-        db.query(UserPlayer)
-        .filter(UserPlayer.user_id == user.id, UserPlayer.en_club == False)
+    rows = (
+        db.query(PlantillaJugador, UserPlayer, Player)
+        .join(UserPlayer, PlantillaJugador.user_player_id == UserPlayer.id)
+        .join(Player, PlantillaJugador.player_id == Player.id)
+        .filter(PlantillaJugador.plantilla_id == plantilla.id)
+        .order_by(PlantillaJugador.orden.asc())
         .all()
     )
-    for sp in sold_players:
-        if (sp.partidos_cooldown or 0) > 0:
-            sp.partidos_cooldown = max(0, int(sp.partidos_cooldown) - 1)
-        # Recupera +25% de energía por cada partido de descanso fuera
-        cur_e = int(sp.energia if sp.energia is not None else 100)
-        if cur_e < 100:
-            sp.energia = min(100, cur_e + 25)
+    if not rows:
+        return plantilla, None, [], []
 
-    db.commit()
-    db.refresh(user)
-    invalidate_leaderboard_cache()
-    current_rank = get_user_rank(db, user.id)
+    slots: List[Optional[Tuple[PlantillaJugador, UserPlayer, Player]]] = [None] * 10
+    fallback_starters: List[Tuple[PlantillaJugador, UserPlayer, Player]] = []
+    fallback_bench: List[Tuple[PlantillaJugador, UserPlayer, Player]] = []
+
+    for row in rows:
+        pj = row[0]
+        pos_str = pj.posicion_cancha or ""
+        placed = False
+        if pos_str.startswith("SLOT_"):
+            try:
+                slot_idx = int(pos_str.split("SLOT_")[-1])
+                if 0 <= slot_idx < 10 and slots[slot_idx] is None:
+                    slots[slot_idx] = row
+                    placed = True
+            except ValueError:
+                pass
+        if not placed:
+            if pj.es_titular:
+                fallback_starters.append(row)
+            else:
+                fallback_bench.append(row)
+
+    for s in fallback_starters:
+        for i in range(6):
+            if slots[i] is None:
+                slots[i] = s
+                break
+
+    for b in fallback_bench:
+        for i in range(6, 10):
+            if slots[i] is None:
+                slots[i] = b
+                break
+
+    starter_rows = [r for r in slots[:6] if r is not None]
+    bench_rows = [r for r in slots[6:10] if r is not None]
+    if len(starter_rows) < 6:
+        return plantilla, None, [], []
+
+    def _to_sim_player(p: Player) -> Dict[str, Any]:
+        return {
+            "id": p.id,
+            "name": p.nombre,
+            "nombre": p.nombre,
+            "role": p.posicion_base,
+            "posicion_base": p.posicion_base,
+            "rating_general": int(p.rating_general or p.media_juego or 75),
+            "media_juego": int(p.media_juego or p.rating_general or 75),
+            "rating_ataque": int(p.rating_ataque or 70),
+            "rating_defensa": int(p.rating_defensa or 70),
+            "rating_creacion": int(p.rating_creacion or 70),
+            "rating_tecnica": int(p.rating_tecnica or 70),
+            "rating_fisico": int(p.rating_fisico or 75),
+            "rating_palmares": int(p.rating_palmares or 70),
+        }
+
+    ordered_players = [_to_sim_player(r[2]) for r in starter_rows] + [
+        _to_sim_player(r[2]) for r in bench_rows
+    ]
+    squad_dict = {
+        "name": target_user.team_name or plantilla.nombre or "Tu Equipo",
+        "formation": plantilla.formacion or "1-2-2-1",
+        "players": ordered_players,
+    }
+    starter_ups = [r[1] for r in starter_rows]
+    bench_ups = [r[1] for r in bench_rows]
+    return plantilla, squad_dict, starter_ups, bench_ups
+
+
+def _resolve_rival_squad(
+    rival_user_id: Optional[int],
+    current_user: User,
+    db: Session,
+) -> Tuple[Optional[User], Optional[Plantilla], Dict[str, Any], str]:
+    """
+    Valida al rival especificado por rival_user_id o asigna CPU oficial del servidor.
+    - Rechaza auto-partidos (400), rival inexistente (404) o rival sin plantilla activa válida (400).
+    """
+    if rival_user_id is None:
+        cpu_squad = _get_random_cpu_squad()
+        return None, None, cpu_squad, cpu_squad["name"]
+
+    if rival_user_id == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No puedes disputar un partido contra ti mismo.",
+        )
+
+    rival_user = db.query(User).filter(User.id == rival_user_id).first()
+    if not rival_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="El rival especificado no existe.",
+        )
+
+    rival_plantilla, rival_squad, _, _ = _load_user_active_squad_from_db(rival_user, db)
+    if not rival_plantilla or not rival_squad:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El rival especificado no posee una plantilla activa válida (mínimo 6 titulares).",
+        )
+
+    rival_label = rival_user.team_name or rival_plantilla.nombre or "Equipo Rival"
+    return rival_user, rival_plantilla, rival_squad, rival_label
+
+
+def _compute_server_mvp(
+    sim_result: Dict[str, Any],
+    home_squad: Dict[str, Any],
+    away_squad: Dict[str, Any],
+) -> Tuple[Optional[str], Optional[str], Optional[float], str]:
+    """Deriva el MVP exclusivamente de los eventos simulados en el servidor."""
+    events = sim_result.get("events") or []
+    goal_counts: Dict[Tuple[str, str], int] = {}
+    save_counts: Dict[Tuple[str, str], int] = {}
+
+    for ev in events:
+        if ev.get("isPeriodBreak"):
+            continue
+        p_name = str(ev.get("player") or "").strip()
+        side = "visitante" if ev.get("side") == "away" else "local"
+        ev_type = str(ev.get("type") or "").lower()
+        if not p_name:
+            continue
+        if ev_type in ("goal", "penalty-goal"):
+            goal_counts[(p_name, side)] = goal_counts.get((p_name, side), 0) + 1
+        elif ev_type == "save":
+            save_counts[(p_name, side)] = save_counts.get((p_name, side), 0) + 1
+
+    role_by_name: Dict[str, str] = {}
+    for p in (home_squad.get("players") or []) + (away_squad.get("players") or []):
+        if p.get("name"):
+            role_by_name[p["name"]] = str(p.get("role") or p.get("posicion_base") or "MC")[:10]
+
+    if goal_counts:
+        (mvp_name, mvp_side), goals = max(goal_counts.items(), key=lambda kv: kv[1])
+        mvp_rating = round(min(9.9, 7.6 + goals * 0.7), 1)
+        return mvp_name[:120], role_by_name.get(mvp_name, "DEL"), mvp_rating, mvp_side
+
+    if save_counts:
+        (mvp_name, mvp_side), saves = max(save_counts.items(), key=lambda kv: kv[1])
+        mvp_rating = round(min(9.5, 7.3 + saves * 0.4), 1)
+        return mvp_name[:120], role_by_name.get(mvp_name, "POR"), mvp_rating, mvp_side
+
+    first_home = (home_squad.get("players") or [{}])[0]
+    fallback_name = str(first_home.get("name") or "Leyenda")[:120]
+    fallback_role = str(first_home.get("role") or "MC")[:10]
+    return fallback_name, fallback_role, 7.2, "local"
+
+
+def _build_record_response(
+    partido: Partido,
+    user: User,
+    previous_rank: Optional[int],
+    current_rank: Optional[int],
+    is_replay: bool = False,
+) -> Dict[str, Any]:
+    if partido.resultado == "local":
+        res_label = "VICTORIA"
+    elif partido.resultado == "empate":
+        res_label = "EMPATE"
+    else:
+        res_label = "DERROTA"
 
     rank_movement = "same"
     if previous_rank is not None and current_rank is not None:
@@ -427,21 +406,29 @@ def record_finished_match(
             rank_movement = "up"
         elif current_rank > previous_rank:
             rank_movement = "down"
-        else:
-            rank_movement = "same"
-    elif current_rank is not None:
-        rank_movement = "same"
 
     return {
         "status": "recorded",
+        "idempotent_replay": is_replay,
         "partido_id": partido.id,
+        "idempotency_key": partido.idempotency_key,
         "user_id": user.id,
+        "goles_local": partido.goles_local,
+        "goles_visitante": partido.goles_visitante,
         "resultado": res_label,
-        "variacion_elo": elo_var_local,
+        "variacion_elo": partido.variacion_elo_local,
         "nuevo_elo": user.elo_rating,
         "previous_rank": previous_rank,
         "current_rank": current_rank,
         "rank_movement": rank_movement,
+        "visitante_user_id": partido.visitante_user_id,
+        "plantilla_visitante_id": partido.plantilla_visitante_id,
+        "mvp": {
+            "name": partido.mvp_nombre,
+            "role": partido.mvp_rol,
+            "matchRating": partido.mvp_rating,
+            "isRival": partido.mvp_equipo == "visitante",
+        } if partido.mvp_nombre else None,
         "record": {
             "partidos_jugados": user.partidos_jugados,
             "victorias": user.victorias,
@@ -451,16 +438,263 @@ def record_finished_match(
     }
 
 
+@router.post("/record")
+def record_finished_match(
+    payload: RecordMatchRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Simula y registra de forma 100% server-authoritative un partido oficial en transacción atómica.
+    Ignora marcadores, eventos, MVP, estadísticas y plantillas enviados por el cliente.
+    Soporta idempotencia vía header 'Idempotency-Key' o 'payload.idempotency_key'.
+    """
+    _assert_owner_or_forbid(payload.user_id, current_user)
+    _ensure_match_columns(db)
+
+    # 1. Idempotencia evaluada ANTES del rate limiter para responder reintentos legítimos
+    idem_key = _extract_idempotency_key(request, payload.idempotency_key)
+    if idem_key:
+        existing_match = (
+            db.query(Partido)
+            .filter(
+                Partido.local_user_id == current_user.id,
+                Partido.idempotency_key == idem_key,
+            )
+            .first()
+        )
+        if existing_match:
+            current_rank = get_user_rank(db, current_user.id)
+            return _build_record_response(
+                existing_match,
+                current_user,
+                previous_rank=current_rank,
+                current_rank=current_rank,
+                is_replay=True,
+            )
+
+    # 2. Protección Anti-Spam / Rate Limiting (mínimo 6s entre partidos nuevos)
+    rate_key = f"user_{current_user.id}"
+    allowed, remaining = _MATCH_RECORD_LIMITER.check_and_update(rate_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Anti-spam activo: espera {round(remaining, 1)}s antes de registrar otro partido.",
+        )
+
+    # 3. Cargar plantilla activa oficial del usuario autenticado desde BD
+    plantilla_local, home_squad_db, starter_ups, bench_ups = _load_user_active_squad_from_db(
+        current_user, db
+    )
+    if not plantilla_local or not home_squad_db:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Necesitas una plantilla activa con al menos 6 titulares guardados para disputar un partido.",
+        )
+
+    # 4. Validar rival (si viene rival_user_id) o asignar CPU del servidor
+    rival_user, rival_plantilla, away_squad_db, rival_label = _resolve_rival_squad(
+        payload.rival_user_id, current_user, db
+    )
+
+    # 5. Ejecutar simulación oficial 100% en servidor (ignorando datos del cliente)
+    sim_result = simulation_service.simulate(home_squad_db, away_squad_db)
+    home_score = int(sim_result["home_team"]["score"])
+    away_score = int(sim_result["away_team"]["score"])
+
+    if home_score > away_score:
+        res_enum = "local"
+        elo_var_local = 25
+    elif home_score == away_score:
+        res_enum = "empate"
+        elo_var_local = 5
+    else:
+        res_enum = "visitante"
+        elo_var_local = -15
+
+    # BE-05: No alterar ELO ni récord de terceros en retos asíncronos
+    elo_var_visitante = 0
+
+    events_list = [e for e in (sim_result.get("events") or []) if not e.get("isPeriodBreak")]
+    sim_stats = sim_result.get("stats") or {}
+    pos_obj = sim_stats.get("possession") or {}
+    shots_obj = sim_stats.get("shots") or {}
+
+    pos_home = int(pos_obj.get("home") or 50)
+    pos_away = max(0, 100 - pos_home)
+    home_saves = sum(1 for e in events_list if e.get("side") == "home" and e.get("type") == "save")
+    away_saves = sum(1 for e in events_list if e.get("side") == "away" and e.get("type") == "save")
+    home_yellows = sum(1 for e in events_list if e.get("side") == "home" and e.get("type") == "yellow-card")
+    away_yellows = sum(1 for e in events_list if e.get("side") == "away" and e.get("type") == "yellow-card")
+    home_reds = sum(1 for e in events_list if e.get("side") == "home" and e.get("type") == "red-card")
+    away_reds = sum(1 for e in events_list if e.get("side") == "away" and e.get("type") == "red-card")
+    tiros_local = int(shots_obj.get("home") or 0)
+    tiros_visitante = int(shots_obj.get("away") or 0)
+
+    mvp_name, mvp_role, mvp_rating, mvp_side = _compute_server_mvp(
+        sim_result, home_squad_db, away_squad_db
+    )
+
+    previous_rank = get_user_rank(db, current_user.id)
+
+    # 6. Persistencia atómica (commit completo o rollback total)
+    try:
+        partido = Partido(
+            idempotency_key=idem_key,
+            local_user_id=current_user.id,
+            visitante_user_id=rival_user.id if rival_user else None,
+            nombre_visitante_ia=rival_label[:100],
+            plantilla_local_id=plantilla_local.id,
+            plantilla_visitante_id=rival_plantilla.id if rival_plantilla else None,
+            formacion_local=(home_squad_db.get("formation") or "1-2-2-1")[:10],
+            formacion_visitante=(away_squad_db.get("formation") or "1-2-2-1")[:10],
+            goles_local=home_score,
+            goles_visitante=away_score,
+            resultado=res_enum,
+            variacion_elo_local=elo_var_local,
+            variacion_elo_visitante=elo_var_visitante,
+            mvp_nombre=mvp_name,
+            mvp_rol=mvp_role,
+            mvp_rating=mvp_rating,
+            mvp_equipo=mvp_side,
+            posesion_local=pos_home,
+            posesion_visitante=pos_away,
+            tiros_local=tiros_local,
+            tiros_visitante=tiros_visitante,
+            atajadas_local=home_saves,
+            atajadas_visitante=away_saves,
+            amarillas_local=home_yellows,
+            amarillas_visitante=away_yellows,
+            rojas_local=home_reds,
+            rojas_visitante=away_reds,
+        )
+        db.add(partido)
+        db.flush()
+
+        all_players = db.query(Player.id, Player.nombre).all()
+        player_id_by_name = {p.nombre.lower(): p.id for p in all_players if p.nombre}
+        home_goals_by_pid: Dict[int, int] = {}
+
+        for ev in events_list:
+            minute = max(0, min(120, int(ev.get("minute") or 0)))
+            second = max(0, min(59, int(ev.get("second") or 0)))
+            ev_type = _normalize_event_type(str(ev.get("type") or "EVENTO"))
+            side = "visitante" if ev.get("side") == "away" else "local"
+            p_name = str(ev.get("player") or "").strip()
+            detail = str(ev.get("detail") or "").strip()
+            desc = f"{p_name} - {detail}".strip(" -") or ev_type
+            matched_pid = player_id_by_name.get(p_name.lower()) if p_name else None
+
+            if side == "local" and ev_type == "GOL" and matched_pid:
+                home_goals_by_pid[matched_pid] = home_goals_by_pid.get(matched_pid, 0) + 1
+
+            db.add(
+                EventoPartido(
+                    partido_id=partido.id,
+                    minuto=minute,
+                    segundo=second,
+                    tipo=ev_type,
+                    descripcion=desc[:255],
+                    equipo=side,
+                    player_id=matched_pid,
+                    jugador_nombre=p_name[:120] if p_name else None,
+                )
+            )
+
+        # Actualizar récord competitivo y ELO únicamente del participante autenticado (current_user)
+        current_elo = current_user.elo_rating if current_user.elo_rating is not None else 1000
+        current_user.elo_rating = max(0, current_elo + elo_var_local)
+        current_user.partidos_jugados = (current_user.partidos_jugados or 0) + 1
+        if res_enum == "local":
+            current_user.victorias = (current_user.victorias or 0) + 1
+        elif res_enum == "empate":
+            current_user.empates = (current_user.empates or 0) + 1
+        else:
+            current_user.derrotas = (current_user.derrotas or 0) + 1
+        current_user.goles_favor = (current_user.goles_favor or 0) + home_score
+        current_user.goles_contra = (current_user.goles_contra or 0) + away_score
+
+        # Actualizar energía y estadísticas de club desde los slots oficiales en BD
+        mvp_pid = player_id_by_name.get(mvp_name.lower()) if (mvp_name and mvp_side == "local") else None
+        for up in starter_ups:
+            cur_energy = int(up.energia if up.energia is not None else 100)
+            up.energia = max(0, cur_energy - 15)
+            up.partidos_club = (up.partidos_club or 0) + 1
+            up.goles_club = (up.goles_club or 0) + home_goals_by_pid.get(up.player_id, 0)
+            if away_score == 0:
+                up.vallas_invictas_club = (up.vallas_invictas_club or 0) + 1
+            if mvp_pid and up.player_id == mvp_pid:
+                up.mvps_club = (up.mvps_club or 0) + 1
+
+        for up in bench_ups:
+            cur_energy = int(up.energia if up.energia is not None else 100)
+            up.energia = min(100, cur_energy + 25)
+
+        # Recuperación de jugadores vendidos en descanso fuera del club
+        sold_players = (
+            db.query(UserPlayer)
+            .filter(UserPlayer.user_id == current_user.id, UserPlayer.en_club == False)  # noqa: E712
+            .all()
+        )
+        for sp in sold_players:
+            if (sp.partidos_cooldown or 0) > 0:
+                sp.partidos_cooldown = max(0, int(sp.partidos_cooldown) - 1)
+            cur_e = int(sp.energia if sp.energia is not None else 100)
+            if cur_e < 100:
+                sp.energia = min(100, cur_e + 25)
+
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if idem_key:
+            existing_match = (
+                db.query(Partido)
+                .filter(
+                    Partido.local_user_id == current_user.id,
+                    Partido.idempotency_key == idem_key,
+                )
+                .first()
+            )
+            if existing_match:
+                current_rank = get_user_rank(db, current_user.id)
+                return _build_record_response(
+                    existing_match,
+                    current_user,
+                    previous_rank=current_rank,
+                    current_rank=current_rank,
+                    is_replay=True,
+                )
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+    db.refresh(current_user)
+    invalidate_leaderboard_cache()
+    current_rank = get_user_rank(db, current_user.id)
+
+    return _build_record_response(
+        partido,
+        current_user,
+        previous_rank=previous_rank,
+        current_rank=current_rank,
+        is_replay=False,
+    )
+
+
 @router.post("/simulate")
 def simulate_match(
     request: Request,
     req: Optional[SimulateRequest] = None,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Ejecuta el motor de simulación 6v6 en servidor."""
-    # 1. Seguridad: Anti-Spam / Rate Limiting (mínimo 3s entre simulaciones)
-    user = _resolve_user(request, db, allow_explicit=False)
-    rate_key = _get_client_identifier(request, user)
+    """Ejecuta el motor de simulación 6v6 en servidor usando plantillas oficiales desde BD."""
+    if req is not None:
+        _assert_owner_or_forbid(req.user_id, current_user)
+
+    rate_key = f"user_{current_user.id}"
     allowed, remaining = _MATCH_SIMULATE_LIMITER.check_and_update(rate_key)
     if not allowed:
         raise HTTPException(
@@ -468,28 +702,17 @@ def simulate_match(
             detail=f"Anti-spam activo: espera {round(remaining, 1)}s antes de simular otro partido.",
         )
 
-    payload = req.model_dump() if req else {}
-    home_squad = payload.get("home_squad")
-    away_squad = payload.get("away_squad")
+    plantilla_local, home_squad_db, _, _ = _load_user_active_squad_from_db(current_user, db)
+    if not plantilla_local or not home_squad_db:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Necesitas una plantilla activa con al menos 6 titulares guardados para simular un partido.",
+        )
 
-    if not home_squad or not home_squad.get("players"):
-        home_squad = {
-            "name": "Tu Equipo",
-            "formation": "1-2-2-1",
-            "players": [
-                {"name": "Casillas", "role": "POR", "rating_general": 89, "rating_defensa": 30, "rating_creacion": 20, "rating_tecnica": 40, "rating_ataque": 10, "rating_fisico": 82, "rating_palmares": 88},
-                {"name": "Maldini", "role": "DEF", "rating_general": 92, "rating_defensa": 92, "rating_creacion": 70, "rating_tecnica": 78, "rating_ataque": 40, "rating_fisico": 85, "rating_palmares": 92},
-                {"name": "Baresi", "role": "DEF", "rating_general": 90, "rating_defensa": 93, "rating_creacion": 68, "rating_tecnica": 75, "rating_ataque": 35, "rating_fisico": 79, "rating_palmares": 90},
-                {"name": "Zidane", "role": "MC", "rating_general": 96, "rating_creacion": 96, "rating_tecnica": 98, "rating_ataque": 88, "rating_defensa": 65, "rating_fisico": 83, "rating_palmares": 95},
-                {"name": "Xavi", "role": "MC", "rating_general": 94, "rating_creacion": 97, "rating_tecnica": 95, "rating_ataque": 78, "rating_defensa": 68, "rating_fisico": 76, "rating_palmares": 94},
-                {"name": "Messi", "role": "DEL", "rating_general": 99, "rating_ataque": 99, "rating_tecnica": 99, "rating_creacion": 95, "rating_defensa": 35, "rating_fisico": 80, "rating_palmares": 99},
-            ],
-        }
+    rival_user_id = req.rival_user_id if req else None
+    _, _, away_squad_db, _ = _resolve_rival_squad(rival_user_id, current_user, db)
 
-    if not away_squad or not away_squad.get("players"):
-        away_squad = _get_random_cpu_squad()
-
-    sim_result = simulation_service.simulate(home_squad, away_squad)
+    sim_result = simulation_service.simulate(home_squad_db, away_squad_db)
     home_score = sim_result["home_team"]["score"]
     away_score = sim_result["away_team"]["score"]
 
@@ -506,34 +729,31 @@ def simulate_match(
         pts = -15
         elo_var = -15
 
-    goal_events = [e for e in sim_result.get("events", []) if e.get("type") == "goal"]
-    mvp = goal_events[0]["player"] if goal_events else home_squad["players"][0]["name"]
+    mvp_name, _, _, _ = _compute_server_mvp(sim_result, home_squad_db, away_squad_db)
 
     sim_result["summary"] = {
         "result_type": res_type,
         "points_gained": pts,
         "elo_variation": elo_var,
-        "mvp": mvp,
+        "mvp": mvp_name,
     }
     return sim_result
 
 
 @router.get("/opponents")
 def get_real_opponents(
-    request: Request,
     user_id: Optional[int] = None,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Retorna las plantillas activas de otros usuarios reales registrados en MySQL para Matchmaking P2P."""
-    from app.models.squad import PlantillaJugador
-    user = _resolve_user(request, db, explicit_user_id=user_id, allow_explicit=True)
+    _assert_owner_or_forbid(user_id, current_user)
+
     query = (
         db.query(Plantilla)
         .join(User, User.id == Plantilla.user_id)
-        .filter(Plantilla.es_activa == True)
+        .filter(Plantilla.es_activa == True, Plantilla.user_id != current_user.id)  # noqa: E712
     )
-    if user:
-        query = query.filter(Plantilla.user_id != user.id)
 
     plantillas = query.order_by(Plantilla.id.desc()).all()
     opponents = []
@@ -596,120 +816,115 @@ def get_real_opponents(
 
 @router.get("/cpu-opponents")
 def get_cpu_opponents(
-    request: Request,
     user_id: Optional[int] = None,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Retorna los rivales reales registrados en MySQL para Matchmaking P2P."""
-    res = get_real_opponents(request, user_id, db)
+    res = get_real_opponents(user_id=user_id, current_user=current_user, db=db)
     return {"count": res["count"], "teams": res["opponents"]}
 
 
 @router.get("/history")
 def get_match_history(
-    request: Request,
     limit: int = Query(15, ge=1, le=50),
     user_id: Optional[int] = None,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Retorna el historial completo de partidos desde MySQL ('partidos' + 'eventos_partido') listo para el Popup de Historial."""
-    try:
-        user = _resolve_user(request, db, explicit_user_id=user_id, allow_explicit=True)
-        if not user:
-            return []
-        query = db.query(Partido).filter(Partido.local_user_id == user.id)
-        partidos = query.order_by(Partido.id.desc()).limit(limit).all()
+    """Retorna el historial de partidos del mánager autenticado desde MySQL ('partidos' + 'eventos_partido')."""
+    _assert_owner_or_forbid(user_id, current_user)
+    _ensure_match_columns(db)
 
-        if partidos:
-            history_list = []
-            for p in partidos:
-                eventos = (
-                    db.query(EventoPartido)
-                    .filter(EventoPartido.partido_id == p.id)
-                    .order_by(EventoPartido.minuto.asc(), EventoPartido.id.asc())
-                    .all()
-                )
-                if p.resultado == "local":
-                    res_label = "VICTORIA"
-                    res_type = "win"
-                    pts = p.variacion_elo_local if p.variacion_elo_local is not None else 25
-                elif p.resultado == "empate":
-                    res_label = "EMPATE"
-                    res_type = "draw"
-                    pts = p.variacion_elo_local if p.variacion_elo_local is not None else 5
-                else:
-                    res_label = "DERROTA"
-                    res_type = "loss"
-                    pts = p.variacion_elo_local if p.variacion_elo_local is not None else -15
+    query = db.query(Partido).filter(Partido.local_user_id == current_user.id)
+    partidos = query.order_by(Partido.id.desc()).limit(limit).all()
 
-                serialized_events = [
-                    {
-                        "minute": ev.minuto,
-                        "second": ev.segundo,
-                        "type": "goal" if ev.tipo == "GOL" else (
-                            "save" if ev.tipo == "PARADA" else (
-                                "yellow-card" if ev.tipo == "TARJETA_AMARILLA" else (
-                                    "red-card" if ev.tipo == "TARJETA_ROJA" else (
-                                        "substitution" if ev.tipo == "CAMBIO" else ev.tipo.lower()
-                                    )
-                                )
+    history_list = []
+    for p in partidos:
+        eventos = (
+            db.query(EventoPartido)
+            .filter(EventoPartido.partido_id == p.id)
+            .order_by(EventoPartido.minuto.asc(), EventoPartido.id.asc())
+            .all()
+        )
+        if p.resultado == "local":
+            res_label = "VICTORIA"
+            res_type = "win"
+            pts = p.variacion_elo_local if p.variacion_elo_local is not None else 25
+        elif p.resultado == "empate":
+            res_label = "EMPATE"
+            res_type = "draw"
+            pts = p.variacion_elo_local if p.variacion_elo_local is not None else 5
+        else:
+            res_label = "DERROTA"
+            res_type = "loss"
+            pts = p.variacion_elo_local if p.variacion_elo_local is not None else -15
+
+        serialized_events = [
+            {
+                "minute": ev.minuto,
+                "second": ev.segundo,
+                "type": "goal" if ev.tipo == "GOL" else (
+                    "save" if ev.tipo == "PARADA" else (
+                        "yellow-card" if ev.tipo == "TARJETA_AMARILLA" else (
+                            "red-card" if ev.tipo == "TARJETA_ROJA" else (
+                                "substitution" if ev.tipo == "CAMBIO" else ev.tipo.lower()
                             )
-                        ),
-                        "tipo": ev.tipo,
-                        "side": "away" if ev.equipo == "visitante" else "home",
-                        "player": ev.jugador_nombre or "",
-                        "detail": ev.descripcion,
-                    }
-                    for ev in eventos
-                ]
+                        )
+                    )
+                ),
+                "tipo": ev.tipo,
+                "side": "away" if ev.equipo == "visitante" else "home",
+                "player": ev.jugador_nombre or "",
+                "detail": ev.descripcion,
+            }
+            for ev in eventos
+        ]
 
-                history_list.append(
-                    {
-                        "id": p.id,
-                        "rival": p.nombre_visitante_ia or "Leyendas Rival",
-                        "opponent": p.nombre_visitante_ia or "Leyendas Rival",
-                        "homeScore": p.goles_local,
-                        "awayScore": p.goles_visitante,
-                        "score": f"{p.goles_local} - {p.goles_visitante}",
-                        "resultado": res_label,
-                        "resultType": res_type,
-                        "points": pts,
-                        "elo": p.variacion_elo_local,
-                        "homeTeam": {
-                            "name": user.team_name if user else "Tu Equipo",
-                            "score": p.goles_local,
-                            "formation": p.formacion_local,
-                        },
-                        "awayTeam": {
-                            "name": p.nombre_visitante_ia or "Leyendas Rival",
-                            "score": p.goles_visitante,
-                            "formation": p.formacion_visitante,
-                        },
-                        "mvp": {
-                            "name": p.mvp_nombre,
-                            "role": p.mvp_rol,
-                            "matchRating": p.mvp_rating,
-                            "isRival": p.mvp_equipo == "visitante",
-                        } if p.mvp_nombre else None,
-                        "stats": {
-                            "homePossession": p.posesion_local,
-                            "awayPossession": p.posesion_visitante,
-                            "homeShots": p.tiros_local,
-                            "awayShots": p.tiros_visitante,
-                            "homeSaves": p.atajadas_local,
-                            "awaySaves": p.atajadas_visitante,
-                            "homeYellowCards": p.amarillas_local,
-                            "awayYellowCards": p.amarillas_visitante,
-                            "homeRedCards": p.rojas_local,
-                            "awayRedCards": p.rojas_visitante,
-                        },
-                        "events": serialized_events,
-                        "fecha": p.fecha_partido.strftime("%H:%M") if p.fecha_partido else "Reciente",
-                        "relativeDate": p.fecha_partido.strftime("%d/%m/%Y") if p.fecha_partido else "Hoy",
-                    }
-                )
-            return {"history": history_list}
-    except Exception as e:
-        print(f"[Matches API] DB read error: {e}")
+        history_list.append(
+            {
+                "id": p.id,
+                "rival": p.nombre_visitante_ia or "Leyendas Rival",
+                "opponent": p.nombre_visitante_ia or "Leyendas Rival",
+                "homeScore": p.goles_local,
+                "awayScore": p.goles_visitante,
+                "score": f"{p.goles_local} - {p.goles_visitante}",
+                "resultado": res_label,
+                "resultType": res_type,
+                "points": pts,
+                "elo": p.variacion_elo_local,
+                "homeTeam": {
+                    "name": current_user.team_name or "Tu Equipo",
+                    "score": p.goles_local,
+                    "formation": p.formacion_local,
+                },
+                "awayTeam": {
+                    "name": p.nombre_visitante_ia or "Leyendas Rival",
+                    "score": p.goles_visitante,
+                    "formation": p.formacion_visitante,
+                },
+                "mvp": {
+                    "name": p.mvp_nombre,
+                    "role": p.mvp_rol,
+                    "matchRating": p.mvp_rating,
+                    "isRival": p.mvp_equipo == "visitante",
+                } if p.mvp_nombre else None,
+                "stats": {
+                    "homePossession": p.posesion_local,
+                    "awayPossession": p.posesion_visitante,
+                    "homeShots": p.tiros_local,
+                    "awayShots": p.tiros_visitante,
+                    "homeSaves": p.atajadas_local,
+                    "awaySaves": p.atajadas_visitante,
+                    "homeYellowCards": p.amarillas_local,
+                    "awayYellowCards": p.amarillas_visitante,
+                    "homeRedCards": p.rojas_local,
+                    "awayRedCards": p.rojas_visitante,
+                },
+                "events": serialized_events,
+                "fecha": p.fecha_partido.strftime("%H:%M") if p.fecha_partido else "Reciente",
+                "relativeDate": p.fecha_partido.strftime("%d/%m/%Y") if p.fecha_partido else "Hoy",
+            }
+        )
 
-    return {"history": MATCH_HISTORY_CACHE[:limit]}
+    return {"history": history_list}
