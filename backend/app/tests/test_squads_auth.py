@@ -17,9 +17,17 @@ from app.models.player import Player
 from app.models.user import User
 
 
+def _squad_payload_a():
+    return [{"id": i} for i in range(1, 11)]
+
+
+def _squad_payload_b():
+    return [{"id": i} for i in range(2, 12)]
+
+
 @pytest.fixture()
 def squads_env():
-    """Entorno aislado con SQLite en memoria, 2 jugadores de catálogo y TestClient."""
+    """Entorno aislado con SQLite en memoria, 11 jugadores de catálogo y TestClient."""
     engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -29,30 +37,20 @@ def squads_env():
     Base.metadata.create_all(bind=engine)
 
     db = TestingSessionLocal()
-    db.add_all(
-        [
+    roles = ["POR", "DEF", "DEF", "MC", "MC", "DEL", "POR", "DEF", "MC", "DEL", "MC"]
+    for idx, role in enumerate(roles, start=1):
+        db.add(
             Player(
-                id=1,
-                nombre="Diego Maradona",
-                posicion_base="MC",
-                posicion_detalle="Enganche",
-                nacionalidad="Argentina",
-                precio=25.0,
-                media_juego=98,
-                rating_general=98,
-            ),
-            Player(
-                id=2,
-                nombre="Franz Beckenbauer",
-                posicion_base="DEF",
-                posicion_detalle="Líbero",
-                nacionalidad="Alemania",
-                precio=18.5,
-                media_juego=95,
-                rating_general=95,
-            ),
-        ]
-    )
+                id=idx,
+                nombre=f"Leyenda {idx}",
+                posicion_base=role,
+                posicion_detalle=role,
+                nacionalidad="Leyenda",
+                precio=12.0,
+                media_juego=90,
+                rating_general=90,
+            )
+        )
     db.commit()
     db.close()
 
@@ -110,7 +108,7 @@ def test_authenticated_user_saves_and_reads_own_squad_without_user_id(squads_env
 
     save_resp = client.post(
         "/api/squads/save",
-        json={"formation": "1-2-2-1", "players": [{"id": 1}]},
+        json={"formation": "1-2-2-1", "players": _squad_payload_a()},
         headers=headers_a,
     )
     assert save_resp.status_code == 200, save_resp.text
@@ -129,8 +127,7 @@ def test_authenticated_user_saves_and_reads_own_squad_without_user_id(squads_env
     assert inv_resp.status_code == 200
     inv_data = inv_resp.json()
     assert inv_data["user_id"] == user_a_id
-    assert inv_data["count"] == 1
-    assert inv_data["inventory"][0]["id"] == 1
+    assert inv_data["count"] == 10
 
 
 def test_authenticated_user_compat_when_sending_matching_own_user_id(squads_env):
@@ -140,7 +137,7 @@ def test_authenticated_user_compat_when_sending_matching_own_user_id(squads_env)
 
     save_resp = client.post(
         "/api/squads/save",
-        json={"formation": "1-2-2-1", "players": [{"id": 2}], "user_id": user_a_id},
+        json={"formation": "1-2-2-1", "players": _squad_payload_b(), "user_id": user_a_id},
         headers=headers_a,
     )
     assert save_resp.status_code == 200
@@ -155,11 +152,12 @@ def test_admin_can_list_all_squads(squads_env):
     _, token_a = _create_user(session_factory, "a@test.com", "Club A", rol="manager")
     _, token_admin = _create_user(session_factory, "admin@test.com", "Admin FC", rol="admin")
 
-    client.post(
+    save_resp = client.post(
         "/api/squads/save",
-        json={"formation": "1-2-2-1", "players": [{"id": 1}]},
+        json={"formation": "1-2-2-1", "players": _squad_payload_a()},
         headers={"Authorization": f"Bearer {token_a}"},
     )
+    assert save_resp.status_code == 200
 
     resp = client.get("/api/squads/all", headers={"Authorization": f"Bearer {token_admin}"})
     assert resp.status_code == 200
@@ -178,7 +176,7 @@ def test_unauthenticated_requests_return_401_even_with_explicit_user_id(squads_e
     # Guardar plantilla inicial válida de A
     init_resp = client.post(
         "/api/squads/save",
-        json={"formation": "1-2-2-1", "players": [{"id": 1}]},
+        json={"formation": "1-2-2-1", "players": _squad_payload_a()},
         headers={"Authorization": f"Bearer {token_a}"},
     )
     assert init_resp.status_code == 200
@@ -192,7 +190,7 @@ def test_unauthenticated_requests_return_401_even_with_explicit_user_id(squads_e
 
     unauth_save = client.post(
         "/api/squads/save",
-        json={"formation": "1-2-2-1", "players": [], "user_id": user_a_id, "allow_empty": True},
+        json={"formation": "1-2-2-1", "players": _squad_payload_b(), "user_id": user_a_id},
     )
     assert unauth_save.status_code == 401
 
@@ -210,7 +208,7 @@ def test_legacy_token_rejected_on_squads_endpoints(squads_env):
     assert client.get("/api/squads/my-squad", headers=legacy_headers).status_code == 401
     assert client.post(
         "/api/squads/save",
-        json={"formation": "1-2-2-1", "players": [{"id": 1}]},
+        json={"formation": "1-2-2-1", "players": _squad_payload_a()},
         headers=legacy_headers,
     ).status_code == 401
 
@@ -222,17 +220,17 @@ def test_user_a_cannot_read_or_overwrite_user_b_squad_returns_403(squads_env):
     headers_a = {"Authorization": f"Bearer {token_a}"}
     headers_b = {"Authorization": f"Bearer {token_b}"}
 
-    # B guarda su plantilla con jugador 2
+    # B guarda su plantilla (empieza con jugador 2)
     assert client.post(
         "/api/squads/save",
-        json={"formation": "1-2-2-1", "players": [{"id": 2}]},
+        json={"formation": "1-2-2-1", "players": _squad_payload_b()},
         headers=headers_b,
     ).status_code == 200
 
     # A intenta sobrescribir la plantilla de B pasando user_id=B
     forged_save = client.post(
         "/api/squads/save",
-        json={"formation": "1-2-2-1", "players": [{"id": 1}], "user_id": user_b_id},
+        json={"formation": "1-2-2-1", "players": _squad_payload_a(), "user_id": user_b_id},
         headers=headers_a,
     )
     assert forged_save.status_code == 403
@@ -241,7 +239,7 @@ def test_user_a_cannot_read_or_overwrite_user_b_squad_returns_403(squads_env):
     assert client.get(f"/api/squads/my-squad?user_id={user_b_id}", headers=headers_a).status_code == 403
     assert client.get(f"/api/squads/club-inventory?user_id={user_b_id}", headers=headers_a).status_code == 403
 
-    # Confirmar que la plantilla de B sigue intacta con jugador 2
+    # Confirmar que la plantilla de B sigue intacta con jugador 2 en slot 0
     b_squad = client.get("/api/squads/my-squad", headers=headers_b)
     assert b_squad.status_code == 200
     assert b_squad.json()["players"][0]["id"] == 2
@@ -270,7 +268,7 @@ def test_valid_jwt_for_nonexistent_user_returns_401(squads_env):
     assert client.get("/api/squads/my-squad", headers=headers).status_code == 401
     assert client.post(
         "/api/squads/save",
-        json={"formation": "1-2-2-1", "players": [{"id": 1}]},
+        json={"formation": "1-2-2-1", "players": _squad_payload_a()},
         headers=headers,
     ).status_code == 401
 
@@ -284,6 +282,6 @@ def test_boundary_invalid_explicit_user_id_values_return_403(squads_env):
         assert client.get(f"/api/squads/my-squad?user_id={bad_uid}", headers=headers_a).status_code == 403
         assert client.post(
             "/api/squads/save",
-            json={"formation": "1-2-2-1", "players": [{"id": 1}], "user_id": bad_uid},
+            json={"formation": "1-2-2-1", "players": _squad_payload_a(), "user_id": bad_uid},
             headers=headers_a,
         ).status_code == 403

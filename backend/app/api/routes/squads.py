@@ -4,7 +4,9 @@ Rutas de gestión de plantillas y club: persistencia en 'user_players' (Inventar
 """
 
 import math
+import threading
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
@@ -16,12 +18,26 @@ from app.core.security import get_current_user
 from app.models.player import Player
 from app.models.squad import UserPlayer, Plantilla, PlantillaJugador
 from app.models.user import User
+from app.services.squad_service import MAX_BUDGET, squad_service
 
 router = APIRouter()
 
-MAX_SALARY_CAP = 150.0
+MAX_SALARY_CAP = float(MAX_BUDGET)
 COOLDOWN_HOURS = 24.0
 COOLDOWN_SECONDS = int(COOLDOWN_HOURS * 3600)  # 86400 segundos (24 horas)
+
+_USER_SQUAD_LOCKS_GUARD = threading.Lock()
+_USER_SQUAD_LOCKS: Dict[int, threading.Lock] = {}
+
+
+def _get_user_squad_lock(user_id: int) -> threading.Lock:
+    """Devuelve un lock por usuario para serializar guardados concurrentes en el mismo proceso."""
+    with _USER_SQUAD_LOCKS_GUARD:
+        lock = _USER_SQUAD_LOCKS.get(user_id)
+        if lock is None:
+            lock = threading.Lock()
+            _USER_SQUAD_LOCKS[user_id] = lock
+        return lock
 
 
 def _get_cooldown_remaining_seconds(vendido_en: Optional[datetime]) -> int:
@@ -232,8 +248,12 @@ def _build_squad_response(plantilla: Plantilla, user: Optional[User], db: Sessio
                 slots[i] = r
                 break
 
-    costo_total = round(sum(float(p["precio"]) for p in slots if p), 2)
-    presupuesto_restante = round(max(0.0, MAX_SALARY_CAP - costo_total), 2)
+    costo_total_dec = sum(
+        (Decimal(str(p["precio"])).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) for p in slots if p),
+        Decimal("0.00"),
+    )
+    costo_total = float(costo_total_dec)
+    presupuesto_restante = float(max(Decimal("0.00"), (MAX_BUDGET - costo_total_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)))
     try:
         db.commit()
     except Exception:
@@ -301,160 +321,128 @@ def save_squad(
     db: Session = Depends(get_db),
 ):
     """Sincroniza el inventario del club ('user_players'), guarda la alineación táctica ('plantillas' + 'plantilla_jugadores')
-    y actualiza el presupuesto del mánager en 'users'."""
+    y actualiza el presupuesto del mánager en 'users' de forma atómica con validación estricta 6+4 y tope 150M."""
     _assert_owner_or_forbid(payload.user_id, current_user)
     _ensure_squad_columns(db)
-    user = current_user
 
-    raw_slots = (payload.players or [])[:10]
-    seen_player_ids = set()
-    valid_entries = []
-    total_cost = 0.0
-
-    for idx, slot in enumerate(raw_slots):
-        if not slot or not isinstance(slot, dict):
-            continue
-        raw_pid = slot.get("id")
-        if raw_pid is None:
-            continue
-        try:
-            pid = int(raw_pid)
-        except (ValueError, TypeError):
-            continue
-        if pid in seen_player_ids:
-            continue
-
-        player_db = db.query(Player).filter(Player.id == pid).first()
-        if not player_db:
-            continue
-
-        seen_player_ids.add(pid)
-        price = float(player_db.precio or 0.0)
-        total_cost += price
-        # SEGURIDAD ANTI-CHEAT: /api/squads/save NO acepta 'energia' desde el cliente.
-        # La energía solo se inicializa al fichar por primera vez o se desgasta/recupera en partidos.
-        valid_entries.append((idx, player_db))
-
-    total_cost = round(total_cost, 2)
-    if total_cost > MAX_SALARY_CAP:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"El costo total de la plantilla ({total_cost}M) supera el límite salarial de {MAX_SALARY_CAP}M.",
-        )
-
-    # 1. Buscar o crear la plantilla activa del usuario
-    plantilla = (
-        db.query(Plantilla)
-        .filter(Plantilla.user_id == user.id, Plantilla.es_activa == True)  # noqa: E712
-        .order_by(Plantilla.id.desc())
-        .first()
+    # 1. Validación autoritativa de composición (10 únicos: 6 titulares + 4 suplentes),
+    # formación oficial y tope salarial de 150.00M con Decimal desde precios reales en BD.
+    validated = squad_service.validate_squad_submission(
+        raw_players=payload.players,
+        formation=payload.formation,
+        db=db,
     )
+    seen_player_ids = {player_db.id for _, player_db, _ in validated.entries}
+    total_cost_float = float(validated.total_cost)
 
-    if not plantilla:
-        plantilla = Plantilla(
-            user_id=user.id,
-            nombre=payload.name or user.team_name or "Mi Alineación Principal",
-            formacion=payload.formation or "1-2-2-1",
-            costo_total=total_cost,
-            es_activa=True,
-        )
-        db.add(plantilla)
-        db.flush()
-    else:
-        plantilla.formacion = payload.formation or plantilla.formacion or "1-2-2-1"
-        plantilla.costo_total = total_cost
-        if payload.name and payload.name.strip():
-            plantilla.nombre = payload.name.strip()[:50]
+    # 2. Sección crítica por usuario (lock por usuario + SELECT ... FOR UPDATE cuando el motor lo soporta)
+    with _get_user_squad_lock(current_user.id):
+        try:
+            # Limpiar caché de sesión para leer siempre el estado recién commiteado tras adquirir el lock
+            db.expire_all()
+            dialect_name = getattr(getattr(db.get_bind(), "dialect", None), "name", "")
+            user_query = db.query(User).filter(User.id == current_user.id)
+            if dialect_name and dialect_name != "sqlite":
+                user_query = user_query.with_for_update()
+            user = user_query.first() or current_user
 
-    # 2. Sincronizar el inventario del club ('user_players'):
-    existing_user_players = db.query(UserPlayer).filter(UserPlayer.user_id == user.id).all()
-    # Salvaguarda: Si el cliente envía una plantilla vacía (0 jugadores válidos) pero el usuario ya tiene
-    # futbolistas comprados en la base de datos, NO destruir el inventario ni la alineación del usuario.
-    active_in_club = [up for up in existing_user_players if getattr(up, "en_club", True) is not False]
-    if not valid_entries and active_in_club and not payload.allow_empty:
-        return {
-            "status": "ignored",
-            "message": "Se preservó la plantilla existente en la base de datos (se ignoró payload vacío accidental).",
-            "max_budget": MAX_SALARY_CAP,
-            "squad": _build_squad_response(plantilla, user, db),
-            "cooldowns": _build_user_cooldowns(user.id, db),
-        }
-
-    # Una vez superada la salvaguarda, vaciar los slots anteriores para escribir los nuevos
-    db.query(PlantillaJugador).filter(PlantillaJugador.plantilla_id == plantilla.id).delete()
-    db.flush()
-
-    # Mapa de futbolistas históricos del usuario (en club o previamente vendidos)
-    existing_by_pid = {up.player_id: up for up in existing_user_players}
-
-    # 2.1 Procesar ventas: jugadores que estaban en la plantilla activa y ya no fueron incluidos
-    for pid, up in list(existing_by_pid.items()):
-        if pid not in seen_player_ids:
-            if getattr(up, "en_club", True):
-                up.en_club = False
-                up.vendido_en = datetime.utcnow()
-                up.partidos_cooldown = 0
-    db.flush()
-
-    # 3. Insertar o reactivar cada jugador fichado en 'user_players' y vincularlo en 'plantilla_jugadores'
-    for slot_idx, player_db in valid_entries:
-        up = existing_by_pid.get(player_db.id)
-        if not up:
-            # Jugador fichado por primera vez en el club:
-            up = UserPlayer(
-                user_id=user.id,
-                player_id=player_db.id,
-                precio_compra=float(player_db.precio or 0.0),
-                energia=100,  # Jugador recién fichado por primera vez arranca con energía al 100%
-                en_club=True,
-                vendido_en=None,
-                partidos_cooldown=0,
+            # Buscar o crear la plantilla activa del usuario
+            plantilla = (
+                db.query(Plantilla)
+                .filter(Plantilla.user_id == user.id, Plantilla.es_activa == True)  # noqa: E712
+                .order_by(Plantilla.id.desc())
+                .first()
             )
-            db.add(up)
+
+            if not plantilla:
+                plantilla = Plantilla(
+                    user_id=user.id,
+                    nombre=payload.name or user.team_name or "Mi Alineación Principal",
+                    formacion=validated.formation,
+                    costo_total=total_cost_float,
+                    es_activa=True,
+                )
+                db.add(plantilla)
+                db.flush()
+            else:
+                plantilla.formacion = validated.formation
+                plantilla.costo_total = total_cost_float
+                if payload.name and payload.name.strip():
+                    plantilla.nombre = payload.name.strip()[:50]
+
+            # Sincronizar inventario del club ('user_players')
+            existing_user_players = db.query(UserPlayer).filter(UserPlayer.user_id == user.id).all()
+
+            # Vaciar los slots anteriores para escribir los 10 nuevos de forma atómica
+            db.query(PlantillaJugador).filter(PlantillaJugador.plantilla_id == plantilla.id).delete()
             db.flush()
-            existing_by_pid[player_db.id] = up
-        else:
-            # Si el jugador ya existía pero estaba marcado como vendido (recompra):
-            if not getattr(up, "en_club", True):
-                rem_sec = _get_cooldown_remaining_seconds(up.vendido_en)
-                if rem_sec > 0:
-                    rem_h = max(1, math.ceil(rem_sec / 3600))
-                    rem_m = max(1, math.ceil(rem_sec / 60))
-                    time_str = f"{rem_h}h" if rem_h > 1 else f"{rem_m}m"
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"No puedes fichar a {player_db.nombre} todavía. Debes esperar 24 hs tras haberlo vendido (restan aprox. {time_str}).",
+
+            existing_by_pid = {up.player_id: up for up in existing_user_players}
+
+            # Procesar ventas: jugadores que estaban en el club y ya no fueron incluidos
+            for pid, up in list(existing_by_pid.items()):
+                if pid not in seen_player_ids:
+                    if getattr(up, "en_club", True):
+                        up.en_club = False
+                        up.vendido_en = datetime.utcnow()
+                        up.partidos_cooldown = 0
+            db.flush()
+
+            # Insertar o reactivar cada jugador fichado en 'user_players' y vincularlo en 'plantilla_jugadores'
+            for slot_idx, player_db, es_titular in validated.entries:
+                up = existing_by_pid.get(player_db.id)
+                if not up:
+                    up = UserPlayer(
+                        user_id=user.id,
+                        player_id=player_db.id,
+                        precio_compra=float(player_db.precio or 0.0),
+                        energia=100,
+                        en_club=True,
+                        vendido_en=None,
+                        partidos_cooldown=0,
                     )
-                # Cooldown de 24 hs cumplido: reactivar en el club al 100% de energía por el día completo de descanso
-                up.en_club = True
-                up.vendido_en = None
-                up.partidos_cooldown = 0
-                up.energia = 100
-                up.precio_compra = float(player_db.precio or 0.0)
+                    db.add(up)
+                    db.flush()
+                    existing_by_pid[player_db.id] = up
+                else:
+                    if not getattr(up, "en_club", True):
+                        rem_sec = _get_cooldown_remaining_seconds(up.vendido_en)
+                        if rem_sec > 0:
+                            rem_h = max(1, math.ceil(rem_sec / 3600))
+                            rem_m = max(1, math.ceil(rem_sec / 60))
+                            time_str = f"{rem_h}h" if rem_h > 1 else f"{rem_m}m"
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=f"No puedes fichar a {player_db.nombre} todavía. Debes esperar 24 hs tras haberlo vendido (restan aprox. {time_str}).",
+                            )
+                        up.en_club = True
+                        up.vendido_en = None
+                        up.partidos_cooldown = 0
+                        up.energia = 100
+                        up.precio_compra = float(player_db.precio or 0.0)
 
-        # SEGURIDAD ANTI-CHEAT: Si el jugador ya existía y estaba activo en el club, /squads/save NUNCA modifica su energía.
-        # Se preserva la energía oficial calculada por el servidor y registrada en la base de datos.
+                pj = PlantillaJugador(
+                    plantilla_id=plantilla.id,
+                    user_player_id=up.id,
+                    player_id=player_db.id,
+                    es_titular=es_titular,
+                    posicion_cancha=f"SLOT_{slot_idx}",
+                    orden=slot_idx + 1,
+                )
+                db.add(pj)
 
-        pj = PlantillaJugador(
-            plantilla_id=plantilla.id,
-            user_player_id=up.id,
-            player_id=player_db.id,
-            es_titular=(slot_idx < 6),
-            posicion_cancha=f"SLOT_{slot_idx}",
-            orden=slot_idx + 1,
-        )
-        db.add(pj)
+            # Actualizar presupuesto disponible del mánager en 'users' (nunca negativo)
+            user.presupuesto = float(validated.remaining_budget)
+            if payload.name and payload.name.strip() and payload.name.strip() != "Tu Equipo":
+                user.team_name = payload.name.strip()
 
-    # 4. Actualizar presupuesto disponible del mánager en 'users'
-    user.presupuesto = round(max(0.0, MAX_SALARY_CAP - total_cost), 2)
-    if payload.name and payload.name.strip() and payload.name.strip() != "Tu Equipo":
-        user.team_name = payload.name.strip()
+            db.commit()
+            db.refresh(plantilla)
+            db.refresh(user)
+        except Exception:
+            db.rollback()
+            raise
 
-    db.commit()
-    db.refresh(plantilla)
-    db.refresh(user)
-
-    # Devolver mapa actualizado de cooldowns de 24 hs
     cooldown_map = _build_user_cooldowns(user.id, db)
 
     return {
