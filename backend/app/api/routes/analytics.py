@@ -4,12 +4,12 @@ consulta las tablas 'partidos', 'user_players', 'players' y 'users'.
 """
 
 from typing import Optional
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import resolve_authenticated_user
+from app.core.security import get_current_user
 from app.models.match import Partido
 from app.models.player import Player
 from app.models.squad import UserPlayer
@@ -25,17 +25,6 @@ router = APIRouter()
 # Caché en memoria para /summary (30s de TTL por usuario)
 _ANALYTICS_SUMMARY_CACHE = {}
 _ANALYTICS_TTL = 30.0
-
-
-def _resolve_user(
-    request: Request,
-    db: Session,
-    explicit_user_id: Optional[int] = None,
-    allow_explicit: bool = True,
-) -> Optional[User]:
-    return resolve_authenticated_user(
-        request, db, explicit_user_id=explicit_user_id, allow_explicit=allow_explicit
-    )
 
 
 @router.get("/meta-stats")
@@ -78,15 +67,21 @@ def get_meta_stats(db: Session = Depends(get_db)):
 
 @router.get("/summary")
 def get_summary(
-    request: Request,
     user_id: Optional[int] = None,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Retorna resumen analítico de rendimiento, MVP del club y racha real de partidos desde MySQL."""
+    """Retorna resumen analítico de rendimiento, MVP del club y racha real del mánager autenticado."""
+    if user_id is not None and user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No tienes permisos para consultar las analíticas de otro usuario.",
+        )
+
     try:
-        user = _resolve_user(request, db, user_id)
+        user = current_user
         now = time.time()
-        cache_key = user.id if user else "anon"
+        cache_key = user.id
         cached = _ANALYTICS_SUMMARY_CACHE.get(cache_key)
         if cached and (now - cached["timestamp"] < _ANALYTICS_TTL):
             return cached["data"]

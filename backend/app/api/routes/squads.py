@@ -44,10 +44,13 @@ def _get_cooldown_remaining_seconds(vendido_en: Optional[datetime]) -> int:
     """Calcula los segundos restantes para cumplir las 24 horas de cooldown tras venta."""
     if not vendido_en:
         return 0
-    now = datetime.utcnow()
-    if getattr(vendido_en, "tzinfo", None) is not None:
-        now = datetime.now(timezone.utc)
-    elapsed = (now - vendido_en).total_seconds()
+    now = datetime.now(timezone.utc)
+    sold_at = (
+        vendido_en.replace(tzinfo=timezone.utc)
+        if getattr(vendido_en, "tzinfo", None) is None
+        else vendido_en
+    )
+    elapsed = (now - sold_at).total_seconds()
     return max(0, int(COOLDOWN_SECONDS - elapsed))
 
 
@@ -384,7 +387,7 @@ def save_squad(
                 if pid not in seen_player_ids:
                     if getattr(up, "en_club", True):
                         up.en_club = False
-                        up.vendido_en = datetime.utcnow()
+                        up.vendido_en = datetime.now(timezone.utc)
                         up.partidos_cooldown = 0
             db.flush()
 

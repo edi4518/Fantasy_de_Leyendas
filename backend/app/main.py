@@ -7,9 +7,10 @@ autenticación de mánagers y verificación de estado del servicio.
 import base64
 import logging
 import os
+import re
 import time
 import unicodedata
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from fastapi import FastAPI, Depends, Query, Request, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -36,7 +37,7 @@ from sqlalchemy.orm import Session
 # Configuración central y base de datos
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_current_user, is_production_environment
 from app.models.player import Player
 from app.models.user import User
 from app.models.squad import UserPlayer, Plantilla, PlantillaJugador
@@ -57,25 +58,57 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
-# 1. Configuración robusta de CORS
-origins = [
-    "http://localhost:5500",
-    "http://127.0.0.1:5500",
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "http://localhost:8000",
-    "http://127.0.0.1:8000",
-]
+# 1. Configuración robusta y restringida de CORS (BE-13)
+PROD_CORS_ORIGIN_REGEX = r"^https://fantasy-de-leyendas.*\.vercel\.app$"
+DEV_CORS_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1|fantasy-de-leyendas.*\.vercel\.app)(:\d+)?$"
 
-if hasattr(settings, "CORS_ORIGINS") and settings.CORS_ORIGINS:
-    for origin in settings.CORS_ORIGINS:
-        if origin not in origins:
-            origins.append(origin)
+
+def get_cors_config(production: Optional[bool] = None) -> Tuple[List[str], str]:
+    """Resuelve los orígenes explícitos y el regex CORS según el entorno (producción vs desarrollo)."""
+    is_prod = is_production_environment() if production is None else production
+    configured = list(settings.CORS_ORIGINS) if getattr(settings, "CORS_ORIGINS", None) else []
+
+    if is_prod:
+        allowed_origins = [
+            origin
+            for origin in configured
+            if origin
+            and not origin.startswith("http://localhost")
+            and not origin.startswith("http://127.0.0.1")
+        ]
+        return allowed_origins, PROD_CORS_ORIGIN_REGEX
+
+    allowed_origins = [
+        "http://localhost:5500",
+        "http://127.0.0.1:5500",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ]
+    for origin in configured:
+        if origin not in allowed_origins:
+            allowed_origins.append(origin)
+    return allowed_origins, DEV_CORS_ORIGIN_REGEX
+
+
+def is_origin_allowed(origin: Optional[str], production: Optional[bool] = None) -> bool:
+    """Valida si el header Origin está autorizado por la política CORS activa."""
+    if not origin or not isinstance(origin, str):
+        return False
+    clean_origin = origin.strip()
+    allowed_origins, origin_regex = get_cors_config(production=production)
+    if clean_origin in allowed_origins:
+        return True
+    return bool(re.match(origin_regex, clean_origin))
+
+
+origins, cors_origin_regex = get_cors_config()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|.*\.vercel\.app)(:\d+)?$",
+    allow_origin_regex=cors_origin_regex,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -119,13 +152,14 @@ async def configure_html_route_cache(request: Request, call_next):
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    """Manejador global de excepciones: registra el error en servidor y devuelve respuesta genérica sin detalles internos."""
+    """Manejador global de excepciones: registra el error en servidor y devuelve respuesta genérica con CORS seguro."""
     logger.exception("Error interno no controlado en %s %s", request.method, request.url.path)
-    origin = request.headers.get("origin", "*")
-    headers = {
-        "Access-Control-Allow-Origin": origin,
-        "Access-Control-Allow-Credentials": "true",
-    }
+    origin = request.headers.get("origin")
+    headers = {}
+    if is_origin_allowed(origin):
+        headers["Access-Control-Allow-Origin"] = origin.strip()
+        headers["Access-Control-Allow-Credentials"] = "true"
+        headers["Vary"] = "Origin"
     return JSONResponse(
         status_code=500,
         content={"detail": "Error interno en el servidor."},
@@ -369,35 +403,9 @@ def get_players_catalog(
 
 @app.get("/api/health", tags=["Health"])
 @app.get("/health", tags=["Health"], include_in_schema=False)
-def health_check(db: Session = Depends(get_db)):
-    """Endpoint de verificación de estado y conexión activa con las 7 tablas en MySQL (puerto 3306)."""
-    from app.core.database import engine
-    db_url_str = str(engine.url.render_as_string(hide_password=True))
-    return {
-        "status": "ok",
-        "database_engine": engine.dialect.name,
-        "database_url": db_url_str,
-        "port": engine.url.port or 3306,
-        "database_name": engine.url.database,
-        "tables": [
-            "users",
-            "players",
-            "user_players",
-            "plantillas",
-            "plantilla_jugadores",
-            "partidos",
-            "eventos_partido",
-        ],
-        "counts": {
-            "users": db.query(User).count(),
-            "players": db.query(Player).count(),
-            "user_players": db.query(UserPlayer).count(),
-            "plantillas": db.query(Plantilla).count(),
-            "plantilla_jugadores": db.query(PlantillaJugador).count(),
-            "partidos": db.query(Partido).count(),
-            "eventos_partido": db.query(EventoPartido).count(),
-        },
-    }
+def health_check():
+    """Endpoint mínimo de verificación de estado sin exponer metadatos internos de BD."""
+    return {"status": "ok"}
 
 
 # 5. Servir Frontend estático (src/, public/ e index.html) cuando se despliega en Vercel o se accede a la raíz

@@ -206,12 +206,10 @@ def extract_user_id_from_header(auth_header: str) -> Optional[int]:
 def resolve_authenticated_user(
     request: Request,
     db: Session,
-    explicit_user_id: Optional[int] = None,
-    allow_explicit: bool = False,
 ):
     """
-    Resuelve el usuario de la base de datos a partir del header Authorization (Bearer JWT).
-    Solo permite fallback a explicit_user_id si allow_explicit=True (consultas de solo lectura).
+    Resuelve el usuario de la base de datos exclusivamente a partir del header
+    Authorization ('Bearer <jwt>').
     """
     from app.models.user import User
 
@@ -219,11 +217,6 @@ def resolve_authenticated_user(
     uid = extract_user_id_from_header(auth_header)
     if uid is not None:
         user = db.query(User).filter(User.id == uid).first()
-        if user:
-            return user
-
-    if allow_explicit and explicit_user_id:
-        user = db.query(User).filter(User.id == explicit_user_id).first()
         if user:
             return user
 
@@ -239,12 +232,7 @@ def get_current_user(request: Request, db: Session = Depends(get_db)):
     un JWT válido y vigente en el header 'Authorization: Bearer <jwt>'.
     Lanza 401 Unauthorized si falta el token, es inválido/expirado o el usuario no existe.
     """
-    user = resolve_authenticated_user(
-        request,
-        db,
-        explicit_user_id=None,
-        allow_explicit=False,
-    )
+    user = resolve_authenticated_user(request, db)
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

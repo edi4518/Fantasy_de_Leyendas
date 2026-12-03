@@ -5,11 +5,15 @@ Todas las operaciones requieren autenticación JWT con rol 'admin'.
 from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import require_admin_user
+from app.models.match import Partido
 from app.models.player import Player
+from app.models.squad import Plantilla
+from app.models.user import User
 from app.schemas.player_schema import PlayerResponse
 
 router = APIRouter(dependencies=[Depends(require_admin_user)])
@@ -41,9 +45,17 @@ class AdminPlayerUpdate(BaseModel):
 
 @router.get("/stats")
 def get_admin_stats(db: Session = Depends(get_db)):
-    """Estadísticas globales de uso del sistema para administradores."""
-    total_players = db.query(Player).count()
-    return {"total_users": 1, "total_matches": 0, "total_players": total_players}
+    """Estadísticas globales reales de uso del sistema para administradores."""
+    total_users = db.scalar(select(func.count()).select_from(User)) or 0
+    total_players = db.scalar(select(func.count()).select_from(Player)) or 0
+    total_squads = db.scalar(select(func.count()).select_from(Plantilla)) or 0
+    total_matches = db.scalar(select(func.count()).select_from(Partido)) or 0
+    return {
+        "total_users": int(total_users),
+        "total_players": int(total_players),
+        "total_squads": int(total_squads),
+        "total_matches": int(total_matches),
+    }
 
 
 @router.post("", response_model=PlayerResponse, status_code=status.HTTP_201_CREATED)
