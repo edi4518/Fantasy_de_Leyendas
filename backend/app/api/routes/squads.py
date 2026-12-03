@@ -6,13 +6,13 @@ Rutas de gestión de plantillas y club: persistencia en 'user_players' (Inventar
 import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy import text, func
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import resolve_authenticated_user
+from app.core.security import get_current_user
 from app.models.player import Player
 from app.models.squad import UserPlayer, Plantilla, PlantillaJugador
 from app.models.user import User
@@ -94,16 +94,13 @@ class SaveSquadRequest(BaseModel):
     allow_empty: bool = False
 
 
-def _resolve_user(
-    request: Request,
-    db: Session,
-    explicit_user_id: Optional[int] = None,
-    allow_explicit: bool = False,
-) -> Optional[User]:
-    """Obtiene el mánager autenticado a partir del header Authorization (JWT o legacy)."""
-    return resolve_authenticated_user(
-        request, db, explicit_user_id=explicit_user_id, allow_explicit=allow_explicit
-    )
+def _assert_owner_or_forbid(requested_user_id: Optional[int], current_user: User) -> None:
+    """Rechaza con 403 cualquier intento de leer o modificar recursos de otro usuario."""
+    if requested_user_id is not None and requested_user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No tienes permisos para operar sobre recursos de otro usuario.",
+        )
 
 
 def calculate_realistic_rating(partidos: int, goles: int, mvps: int, base_rating: int) -> float:
@@ -255,15 +252,14 @@ def _build_squad_response(plantilla: Plantilla, user: Optional[User], db: Sessio
 
 @router.get("/my-squad", status_code=status.HTTP_200_OK)
 def get_my_squad(
-    request: Request,
     user_id: Optional[int] = None,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Recupera la plantilla activa del mánager desde 'plantillas', 'plantilla_jugadores' y 'user_players'."""
+    """Recupera la plantilla activa del mánager autenticado desde 'plantillas', 'plantilla_jugadores' y 'user_players'."""
+    _assert_owner_or_forbid(user_id, current_user)
     _ensure_squad_columns(db)
-    user = _resolve_user(request, db, explicit_user_id=user_id, allow_explicit=True)
-    if not user:
-        return {"squad": None, "players": []}
+    user = current_user
 
     plantilla = (
         db.query(Plantilla)
@@ -301,18 +297,14 @@ def get_my_squad(
 @router.post("/save", status_code=status.HTTP_200_OK)
 def save_squad(
     payload: SaveSquadRequest,
-    request: Request,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Sincroniza el inventario del club ('user_players'), guarda la alineación táctica ('plantillas' + 'plantilla_jugadores')
     y actualiza el presupuesto del mánager en 'users'."""
+    _assert_owner_or_forbid(payload.user_id, current_user)
     _ensure_squad_columns(db)
-    user = _resolve_user(request, db, explicit_user_id=payload.user_id, allow_explicit=True)
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="No autenticado",
-        )
+    user = current_user
 
     raw_slots = (payload.players or [])[:10]
     seen_player_ids = set()
@@ -476,14 +468,13 @@ def save_squad(
 
 @router.get("/club-inventory", status_code=status.HTTP_200_OK)
 def get_club_inventory(
-    request: Request,
     user_id: Optional[int] = None,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Devuelve el inventario de jugadores comprados por el usuario en la tabla 'user_players' con su energía y stats."""
-    user = _resolve_user(request, db, explicit_user_id=user_id, allow_explicit=True)
-    if not user:
-        return {"count": 0, "inventory": []}
+    """Devuelve el inventario de jugadores comprados por el usuario autenticado en la tabla 'user_players' con su energía y stats."""
+    _assert_owner_or_forbid(user_id, current_user)
+    user = current_user
 
     rows = (
         db.query(UserPlayer, Player)
@@ -496,8 +487,16 @@ def get_club_inventory(
 
 
 @router.get("/all", status_code=status.HTTP_200_OK)
-def list_all_squads(db: Session = Depends(get_db)):
-    """Endpoint de verificación para consultar todas las plantillas guardadas en MySQL."""
+def list_all_squads(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Endpoint administrativo para consultar todas las plantillas guardadas en MySQL."""
+    if (getattr(current_user, "rol", None) or "").strip().lower() != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso restringido a administradores.",
+        )
     plantillas = db.query(Plantilla).order_by(Plantilla.id.desc()).all()
     result = []
     for pl in plantillas:

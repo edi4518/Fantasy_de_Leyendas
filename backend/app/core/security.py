@@ -14,7 +14,7 @@ import secrets
 import time
 from typing import Any, Dict, Optional
 import bcrypt
-from fastapi import Request
+from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -228,3 +228,27 @@ def resolve_authenticated_user(
             return user
 
     return None
+
+
+from app.core.database import get_db
+
+
+def get_current_user(request: Request, db: Session = Depends(get_db)):
+    """
+    Dependencia FastAPI que obtiene el usuario autenticado exclusivamente desde
+    un JWT válido y vigente en el header 'Authorization: Bearer <jwt>'.
+    Lanza 401 Unauthorized si falta el token, es inválido/expirado o el usuario no existe.
+    """
+    user = resolve_authenticated_user(
+        request,
+        db,
+        explicit_user_id=None,
+        allow_explicit=False,
+    )
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="No autenticado",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user
