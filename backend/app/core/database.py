@@ -1,5 +1,6 @@
 import os
 import csv
+from decimal import Decimal
 import logging
 from typing import Generator, Optional
 from sqlalchemy import create_engine, inspect, text
@@ -504,7 +505,7 @@ def seed_database_if_needed():
                                 balones_oro_norm=float(row["balones_oro_norm"] or 0.0),
                                 titulos_norm=float(row["titulos_norm"] or 0.0),
                                 rating_palmares=int(row["rating_palmares"] or 0),
-                                precio=float(row["precio"] or 0.0),
+                                precio=Decimal(str(row["precio"] or "0.00")),
                                 rating_general=int(row["rating_general"] or 0),
                                 media_juego=int(row["media_juego"] or 0),
                             )
