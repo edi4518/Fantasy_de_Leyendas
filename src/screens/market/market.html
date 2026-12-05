@@ -1,4 +1,4 @@
-<link rel="stylesheet" href="/src/styles/screens/market.css?v=227">
+<link rel="stylesheet" href="/src/styles/screens/market.css?v=228">
 <div class="market-screen" data-purpose="market-screen-container">
   <!-- BEGIN: MainHeader (Sección superior fija: Título, Presupuesto, Buscador y Filtros) -->
   <header class="market-header" data-purpose="market-header">
@@ -67,6 +67,19 @@
       </div>
       <div id="tray-chips-container" class="tray-chips-container">
       </div>
+    </section>
+
+    <!-- Banner de borrador pendiente (cuando se liberó un cupo y falta fichar reemplazo) -->
+    <section id="market-draft-banner" class="market-draft-banner" data-purpose="market-draft-banner" hidden>
+      <div class="market-draft-banner__content">
+        <span class="market-draft-banner__icon" aria-hidden="true">⚠️</span>
+        <p id="market-draft-banner-text" class="market-draft-banner__text">
+          Tenés 1 puesto libre por cubrir (9/10). Fichá un reemplazo y guardá la plantilla para confirmar la venta.
+        </p>
+      </div>
+      <button id="btn-discard-squad-draft" class="market-draft-banner__discard-btn" type="button">
+        Descartar cambios
+      </button>
     </section>
 
     <!-- My Squad Section -->

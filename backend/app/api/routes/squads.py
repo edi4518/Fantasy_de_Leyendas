@@ -54,28 +54,49 @@ def _get_cooldown_remaining_seconds(vendido_en: Optional[datetime]) -> int:
     return max(0, int(COOLDOWN_SECONDS - elapsed))
 
 
+def _format_cooldown_duration(rem_sec: int) -> str:
+    """Formatea segundos restantes en formato legible (ej. '23h 45m' o '45m')."""
+    total_min = max(1, math.ceil(rem_sec / 60))
+    hours, minutes = divmod(total_min, 60)
+    if hours > 0 and minutes > 0:
+        return f"{hours}h {minutes}m"
+    if hours > 0:
+        return f"{hours}h"
+    return f"{minutes}m"
+
+
 def _build_user_cooldowns(user_id: int, db: Session) -> Dict[int, Dict[str, Any]]:
     """Genera el diccionario de jugadores en cooldown de 24 hs para un mánager."""
     cooldown_rows = (
         db.query(UserPlayer)
-        .filter(UserPlayer.user_id == user_id, UserPlayer.en_club == False)
+        .filter(UserPlayer.user_id == user_id, UserPlayer.en_club == False)  # noqa: E712
         .all()
     )
     result = {}
+    restored_any = False
     for up in cooldown_rows:
         rem_sec = _get_cooldown_remaining_seconds(up.vendido_en)
         if rem_sec > 0:
             rem_hours = max(1, math.ceil(rem_sec / 3600))
+            rem_minutes = max(1, math.ceil(rem_sec / 60))
             result[up.player_id] = {
                 "player_id": up.player_id,
                 "segundos_restantes": rem_sec,
                 "horas_restantes": rem_hours,
+                "minutos_restantes": rem_minutes,
+                "tiempo_restante": _format_cooldown_duration(rem_sec),
                 "energia": int(up.energia if up.energia is not None else 100),
             }
         elif up.vendido_en is not None:
             # Ya cumplió las 24 horas de descanso fuera del club: recupera al 100% de energía
             if up.energia is not None and up.energia < 100:
                 up.energia = 100
+                restored_any = True
+    if restored_any:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
     return result
 
 
@@ -411,9 +432,7 @@ def save_squad(
                     if not getattr(up, "en_club", True):
                         rem_sec = _get_cooldown_remaining_seconds(up.vendido_en)
                         if rem_sec > 0:
-                            rem_h = max(1, math.ceil(rem_sec / 3600))
-                            rem_m = max(1, math.ceil(rem_sec / 60))
-                            time_str = f"{rem_h}h" if rem_h > 1 else f"{rem_m}m"
+                            time_str = _format_cooldown_duration(rem_sec)
                             raise HTTPException(
                                 status_code=status.HTTP_400_BAD_REQUEST,
                                 detail=f"No puedes fichar a {player_db.nombre} todavía. Debes esperar 24 hs tras haberlo vendido (restan aprox. {time_str}).",

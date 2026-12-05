@@ -5,7 +5,7 @@
  * la caché de pantallas HTML, controladores JS, estilos CSS y estado obsoleto en localStorage.
  */
 
-export const APP_VERSION = '1.3.0';
+export const APP_VERSION = '1.3.1';
 
 /**
  * Versionado de datos locales para migración de localStorage.

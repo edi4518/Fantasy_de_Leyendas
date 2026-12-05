@@ -1821,3 +1821,72 @@
   font-weight: 800;
 }
 
+/* Banner de borrador pendiente de plantilla (ej. 9/10 tras liberar un cupo) */
+.market-draft-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  background-color: #FEF3C7;
+  border: 1px solid #F59E0B;
+  border-radius: 14px;
+  padding: 0.75rem 1rem;
+  margin-bottom: 0.875rem;
+  color: #92400E;
+}
+
+.market-draft-banner[hidden] {
+  display: none;
+}
+
+.market-draft-banner__content {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.market-draft-banner__icon {
+  font-size: 1rem;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.market-draft-banner__text {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #78350F;
+}
+
+.market-draft-banner__discard-btn {
+  background-color: #FFFFFF;
+  color: #92400E;
+  border: 1px solid #D97706;
+  border-radius: 10px;
+  padding: 0.45rem 0.75rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.market-draft-banner__discard-btn:hover {
+  background-color: #D97706;
+  color: #FFFFFF;
+}
+
+/* Botón de venta bloqueado por cooldown de 24 hs */
+.btn-player-action--sell.is-cooldown-blocked {
+  opacity: 0.55;
+  cursor: not-allowed;
+  background-color: #F1F5F9;
+  color: #64748B;
+  border-color: #CBD5E1;
+}
+
+

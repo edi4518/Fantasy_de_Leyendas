@@ -1,4 +1,4 @@
-<link rel="stylesheet" href="/src/styles/screens/lineup.css?v=43">
+<link rel="stylesheet" href="/src/styles/screens/lineup.css?v=44">
 <!-- Vista HTML: Pizarra Táctica y Alineación (6 titulares + 3 suplentes) -->
 <div class="lineup-container" data-purpose="tactical-board-screen">
   <!-- Cabecera de la pantalla -->
@@ -52,6 +52,19 @@
       </button>
     </div>
   </header>
+
+  <!-- Banner de borrador pendiente (cuando hay cambios sin confirmar en el servidor) -->
+  <section id="lineup-draft-banner" class="lineup-draft-banner" data-purpose="lineup-draft-banner" hidden>
+    <div class="lineup-draft-banner__content">
+      <span class="lineup-draft-banner__icon" aria-hidden="true">⚠️</span>
+      <p id="lineup-draft-banner-text" class="lineup-draft-banner__text">
+        Tenés 1 puesto libre por cubrir (9/10). Fichá un reemplazo y guardá la plantilla para confirmar la venta.
+      </p>
+    </div>
+    <button id="btn-discard-lineup-draft" class="lineup-draft-banner__discard-btn" type="button">
+      Descartar cambios
+    </button>
+  </section>
 
   <!-- Pizarra táctica / Campo de juego -->
   <section class="pitch-card" aria-label="Cancha de fútbol táctica">

@@ -73,6 +73,9 @@ async function initMarketController(container, router) {
   const squadHeaderEl = container.querySelector('#squad-section-header');
   const btnToggleSquad = container.querySelector('#btn-toggle-squad');
   const toggleSquadLabel = container.querySelector('#toggle-squad-label');
+  const draftBannerEl = container.querySelector('#market-draft-banner');
+  const draftBannerTextEl = container.querySelector('#market-draft-banner-text');
+  const btnDiscardDraft = container.querySelector('#btn-discard-squad-draft');
 
   // Elementos del Modal Bottom-Sheet de Estadísticas Individuales
   const modalBackdrop = container.querySelector('#market-player-modal-backdrop');
@@ -117,15 +120,45 @@ async function initMarketController(container, router) {
   let searchQuery = '';
   let sortMode = 'default'; // 'default' | 'price-desc' | 'price-asc'
   let selectedForAction = new Set(); // IDs de jugadores seleccionados con (+)
-  let cooldownPlayers = {}; // { [playerId]: { partidos_cooldown, energia, segundos_restantes, horas_restantes } }
+  let cooldownPlayers = squadService.getCooldownsCache(); // { [playerId]: { partidos_cooldown, energia, segundos_restantes, horas_restantes } }
 
   listAvailable.innerHTML = '<p class="market-feedback-msg p-6 text-center text-sm text-[#6B7280]">Conectando con la base de datos de leyendas...</p>';
 
   try {
     catalog = await playerService.getAllPlayers();
     try {
+      const pendingDraft = squadService.getDraftSquad();
       const remoteRes = await squadService.getMySquad();
-      if (remoteRes && remoteRes.squad && Array.isArray(remoteRes.squad.players)) {
+      if (remoteRes && remoteRes.cooldowns) {
+        cooldownPlayers = remoteRes.cooldowns;
+      }
+
+      if (pendingDraft && pendingDraft.squad && Array.isArray(pendingDraft.squad.players)) {
+        // Respetar el borrador pendiente (ej. 9/10 tras liberar un cupo en Alineación o Mercado)
+        // en lugar de sobreescribirlo con los 10 jugadores de la BD.
+        activeSquad = {
+          name: pendingDraft.squad.name || remoteRes?.squad?.name || 'Tu Equipo',
+          formation: pendingDraft.squad.formation || remoteRes?.squad?.formation || '1-2-2-1',
+          players: [...pendingDraft.squad.players]
+        };
+        ensureTenSlots(activeSquad);
+
+        // Sincronizar energía y metadatos de compra desde BD solo para los jugadores aún presentes en el borrador
+        if (remoteRes && remoteRes.squad && Array.isArray(remoteRes.squad.players)) {
+          activeSquad.players = activeSquad.players.map((lp) => {
+            if (!lp) return null;
+            const rp = remoteRes.squad.players.find((r) => r && Number(r.id) === Number(lp.id));
+            if (!rp) return lp;
+            return {
+              ...lp,
+              energia: rp.energia !== undefined && rp.energia !== null ? rp.energia : lp.energia,
+              fecha_compra: rp.fecha_compra || lp.fecha_compra,
+              adquirido_en: rp.adquirido_en || lp.adquirido_en
+            };
+          });
+          squadService.saveDraftSquad(activeSquad);
+        }
+      } else if (remoteRes && remoteRes.squad && Array.isArray(remoteRes.squad.players)) {
         activeSquad = {
           name: remoteRes.squad.name || activeSquad.name || 'Tu Equipo',
           formation: remoteRes.squad.formation || activeSquad.formation || '1-2-2-1',
@@ -134,9 +167,6 @@ async function initMarketController(container, router) {
         ensureTenSlots(activeSquad);
         localStorage.setItem('fantasy_active_squad', JSON.stringify(activeSquad));
       }
-      if (remoteRes && remoteRes.cooldowns) {
-        cooldownPlayers = remoteRes.cooldowns;
-      }
     } catch (_) {
       // Si no hay plantilla previa en BD, se mantiene la local
     }
@@ -144,6 +174,34 @@ async function initMarketController(container, router) {
   } catch (err) {
     console.error('[Market] Error al conectar con la API de jugadores:', err);
     listAvailable.innerHTML = '<p class="market-feedback-msg p-6 text-center text-sm text-[#C92A2A]">No se pudo conectar con el servidor de la API.</p>';
+  }
+
+  // Botón "Descartar cambios" del banner de borrador pendiente
+  if (btnDiscardDraft) {
+    btnDiscardDraft.addEventListener('click', async () => {
+      squadService.clearDraftSquad();
+      try {
+        const remoteRes = await squadService.getMySquad();
+        if (remoteRes && remoteRes.squad && Array.isArray(remoteRes.squad.players)) {
+          activeSquad = {
+            name: remoteRes.squad.name || 'Tu Equipo',
+            formation: remoteRes.squad.formation || '1-2-2-1',
+            players: remoteRes.squad.players
+          };
+          ensureTenSlots(activeSquad);
+          localStorage.setItem('fantasy_active_squad', JSON.stringify(activeSquad));
+          window.dispatchEvent(new CustomEvent('fantasy:squad-updated', { detail: activeSquad }));
+        }
+        if (remoteRes && remoteRes.cooldowns) {
+          cooldownPlayers = remoteRes.cooldowns;
+        }
+        selectedForAction.clear();
+        renderAllViews();
+        showMarketToast('Cambios pendientes descartados. Plantilla sincronizada con el servidor.', 'info');
+      } catch (err) {
+        showMarketToast('No se pudo resincronizar la plantilla con el servidor.', 'warning');
+      }
+    });
   }
 
   // =============================================================================
@@ -523,8 +581,27 @@ async function initMarketController(container, router) {
   // MÉTODOS DE RENDERIZADO
   // =============================================================================
 
+  function renderDraftBanner() {
+    if (!draftBannerEl || !draftBannerTextEl) return;
+    const squadPlayers = (activeSquad.players || []).filter(Boolean);
+    const missingCount = Math.max(0, 10 - squadPlayers.length);
+    const hasPending = squadService.hasPendingDraft();
+
+    if (hasPending && missingCount > 0) {
+      const slotLabel = missingCount === 1 ? '1 puesto libre' : `${missingCount} puestos libres`;
+      draftBannerTextEl.textContent = `Tenés ${slotLabel} por cubrir (${squadPlayers.length}/10). Fichá un reemplazo y guardá la plantilla para confirmar la venta.`;
+      draftBannerEl.removeAttribute('hidden');
+    } else if (hasPending) {
+      draftBannerTextEl.textContent = 'Tenés cambios pendientes sin confirmar en el servidor. Guardá la plantilla o descartá los cambios.';
+      draftBannerEl.removeAttribute('hidden');
+    } else {
+      draftBannerEl.setAttribute('hidden', '');
+    }
+  }
+
   function renderAllViews() {
     renderHeaderStats();
+    renderDraftBanner();
     renderSquadList();
     renderAvailableList();
     renderTrayAndDock();
@@ -566,6 +643,8 @@ async function initMarketController(container, router) {
       const detailLabel = player.posicion_detalle || POSITION_DETAILS[positionLabel] || 'Jugador de leyenda';
       const rating = player.media_juego || player.rating_general || 75;
       const price = Number(player.precio || 10).toFixed(1).replace('.0', '');
+      const sellCd = squadService.getPlayerCooldownInfo(player, cooldownPlayers);
+      const isSellBlocked = sellCd.isBlocked;
 
       return `
         <article class="player-row-item" data-purpose="squad-player-item" data-id="${player.id}">
@@ -585,6 +664,13 @@ async function initMarketController(container, router) {
                 <span class="player-role-badge player-role-badge--${positionLabel.toLowerCase()}" data-role="${positionLabel}">${positionLabel}</span>
                 <span class="player-desc-text">${detailLabel}</span>
               </div>
+              ${isSellBlocked ? `
+                <div class="player-cooldown-row">
+                  <span class="player-cooldown-badge" title="Cooldown de 24 hs activo: restan ${sellCd.shortLabel}">
+                    🔒 <strong>${sellCd.shortLabel}</strong>
+                  </span>
+                </div>
+              ` : ''}
             </div>
           </div>
           <div class="player-row-right">
@@ -595,11 +681,11 @@ async function initMarketController(container, router) {
                 : `<svg fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M16 3h5v5"></path><path d="M4 20L21 3"></path><path d="M21 16v5h-5"></path><path d="M15 15l6 6"></path><path d="M4 4l5 5"></path></svg>`
               }
             </button>
-            <button aria-label="Vender a ${player.nombre || player.name}" title="Vender jugador" class="btn-player-action btn-player-action--sell btn-sell-player" type="button" data-id="${player.id}">
-              <svg fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
-                <line x1="18" y1="6" x2="6" y2="18"></line>
-                <line x1="6" y1="6" x2="18" y2="18"></line>
-              </svg>
+            <button aria-label="${isSellBlocked ? `Venta bloqueada para ${player.nombre || player.name}` : `Vender a ${player.nombre || player.name}`}" title="${isSellBlocked ? `Bloqueado por cooldown de 24 hs (restan ${sellCd.formatted})` : 'Vender jugador'}" class="btn-player-action btn-player-action--sell btn-sell-player ${isSellBlocked ? 'is-cooldown-blocked' : ''}" ${isSellBlocked ? 'aria-disabled="true"' : ''} type="button" data-id="${player.id}">
+              ${isSellBlocked
+                ? `<svg fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>`
+                : `<svg fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`
+              }
             </button>
           </div>
         </article>
@@ -973,6 +1059,15 @@ async function initMarketController(container, router) {
     if (playerIndex === -1) return;
 
     const player = activeSquad.players[playerIndex];
+    const sellCd = squadService.getPlayerCooldownInfo(player, cooldownPlayers);
+    if (sellCd.isBlocked) {
+      showMarketToast(
+        `⏳ No puedes vender a ${player.nombre || player.name} todavía. Cooldown de 24 hs activo (restan ${sellCd.formatted}).`,
+        'warning'
+      );
+      return;
+    }
+
     showSellConfirmModal(player, () => {
       activeSquad.players[playerIndex] = null;
       // Registrar cooldown de 24 hs localmente para reflejarlo de inmediato en el mercado
@@ -984,9 +1079,13 @@ async function initMarketController(container, router) {
       };
       persistActiveSquad(activeSquad, { allowEmpty: true });
 
+      const remainingCount = (activeSquad.players || []).filter(Boolean).length;
       selectedForAction.delete(playerId);
       renderAllViews();
-      showMarketToast(`Has vendido a ${player.nombre || player.name} por +${player.precio || 10}M. Cooldown activo por 24 horas.`, 'success');
+      showMarketToast(
+        `${player.nombre || player.name} liberado (${remainingCount}/10). Fichá un reemplazo para confirmar la venta en el servidor.`,
+        'success'
+      );
     });
   }
 
@@ -1099,9 +1198,39 @@ async function initMarketController(container, router) {
       }
     });
 
-    persistActiveSquad(activeSquad);
+    const newCount = (activeSquad.players || []).filter(Boolean).length;
+    persistActiveSquad(activeSquad, {
+      onSynced: (res) => {
+        if (res && res.cooldowns) {
+          cooldownPlayers = res.cooldowns;
+        }
+        if (res && res.squad && Array.isArray(res.squad.players)) {
+          activeSquad = {
+            name: res.squad.name || activeSquad.name || 'Tu Equipo',
+            formation: res.squad.formation || activeSquad.formation || '1-2-2-1',
+            players: res.squad.players
+          };
+          ensureTenSlots(activeSquad);
+          localStorage.setItem('fantasy_active_squad', JSON.stringify(activeSquad));
+        }
+        renderAllViews();
+        showMarketToast(`¡Plantilla confirmada y guardada (10/10)!`, 'success');
+      },
+      onError: async (err) => {
+        // Mantener los cambios del usuario en el borrador local para que no pierda su selección
+        // al recibir un HTTP 400 (ej. cooldown de 24 hs, presupuesto > 150M o formación inválida).
+        squadService.saveDraftSquad(activeSquad);
+        showMarketToast(err?.message || 'El servidor rechazó el guardado de la plantilla.', 'warning');
+        renderAllViews();
+      }
+    });
 
-    showMarketToast(`¡Fichaje completado! ${toBuyPlayers.length} futbolista(s) incorporados a tu plantilla.`, 'success');
+    if (newCount < 10) {
+      const missing = 10 - newCount;
+      showMarketToast(`Incorporado(s) (${newCount}/10). Faltan cubrir ${missing} puesto(s) para confirmar la plantilla.`, 'info');
+    } else {
+      showMarketToast(`¡Fichaje completado! Guardando plantilla oficial (10/10)...`, 'success');
+    }
     renderAllViews();
   }
 }
@@ -1270,6 +1399,12 @@ function showMarketToast(message, type = 'success') {
 
 function loadActiveSquadFromStorage() {
   try {
+    const draft = squadService.getDraftSquad();
+    if (draft && draft.squad && Array.isArray(draft.squad.players)) {
+      ensureTenSlots(draft.squad);
+      return draft.squad;
+    }
+
     const raw = localStorage.getItem('fantasy_active_squad');
     if (raw) {
       const parsed = JSON.parse(raw);
@@ -1298,8 +1433,24 @@ function ensureTenSlots(squad) {
   }
 }
 
-function persistActiveSquad(squad, { allowEmpty = false } = {}) {
+function persistActiveSquad(squad, { allowEmpty = false, onSynced = null, onError = null } = {}) {
   try {
+    const players = Array.isArray(squad.players) ? squad.players : [];
+    const realPlayersCount = players.filter(Boolean).length;
+
+    // El backend exige exactamente 10 jugadores (6 titulares + 4 suplentes) en POST /api/squads/save.
+    // Mientras falten puestos por cubrir (ej. 9/10), guardamos borrador explícito sin enviar 400 al servidor.
+    if (realPlayersCount < 10) {
+      if (realPlayersCount > 0 || allowEmpty) {
+        squadService.saveDraftSquad(squad);
+      } else {
+        localStorage.setItem('fantasy_active_squad', JSON.stringify(squad));
+        window.dispatchEvent(new CustomEvent('fantasy:squad-updated', { detail: squad }));
+      }
+      console.debug(`[Market] Borrador pendiente guardado (${realPlayersCount}/10); guardado en backend diferido hasta completar 10 jugadores.`);
+      return;
+    }
+
     localStorage.setItem('fantasy_active_squad', JSON.stringify(squad));
     window.dispatchEvent(new CustomEvent('fantasy:squad-updated', { detail: squad }));
     let currentUserId = null;
@@ -1308,13 +1459,6 @@ function persistActiveSquad(squad, { allowEmpty = false } = {}) {
       if (userObj && userObj.id) currentUserId = Number(userObj.id);
     } catch (_) {}
 
-    // Salvaguarda: NUNCA enviar al backend una plantilla vacía para evitar destruir inventario en BD
-    const hasAnyRealPlayer = Array.isArray(squad.players) && squad.players.some(Boolean);
-    if (!hasAnyRealPlayer && !allowEmpty) {
-      console.debug('[Market] Sincronización con backend omitida (plantilla sin futbolistas).');
-      return;
-    }
-
     squadService.saveSquad({
       formation: squad.formation || '1-2-2-1',
       players: squad.players || [],
@@ -1322,12 +1466,14 @@ function persistActiveSquad(squad, { allowEmpty = false } = {}) {
       user_id: currentUserId,
       allow_empty: allowEmpty
     }).then((res) => {
-      if (res && res.cooldowns) {
-        cooldownPlayers = res.cooldowns;
-        renderAvailableList();
+      if (typeof onSynced === 'function') {
+        onSynced(res);
       }
     }).catch((err) => {
-      console.debug('[Market] Sincronización de plantilla con backend omitida:', err.message);
+      console.debug('[Market] Error al sincronizar plantilla con backend:', err.message);
+      if (typeof onError === 'function') {
+        onError(err);
+      }
     });
   } catch (err) {
     console.debug('[Market] Error al persistir plantilla activa:', err);

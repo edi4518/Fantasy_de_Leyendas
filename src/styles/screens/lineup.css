@@ -1707,3 +1707,62 @@ body.has-lineup-modal-open .bottom-nav,
     box-shadow: 0 0 0 5px rgba(239, 68, 68, 0.75), 0 4px 14px rgba(239, 68, 68, 0.4);
   }
 }
+
+/* 7. Banner de borrador pendiente en Alineación */
+.lineup-draft-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  background-color: #FEF3C7;
+  border: 1px solid #F59E0B;
+  border-radius: 14px;
+  padding: 0.7rem 0.95rem;
+  margin-bottom: 0.85rem;
+  color: #92400E;
+}
+
+.lineup-draft-banner[hidden] {
+  display: none;
+}
+
+.lineup-draft-banner__content {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.lineup-draft-banner__icon {
+  font-size: 1rem;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.lineup-draft-banner__text {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #78350F;
+}
+
+.lineup-draft-banner__discard-btn {
+  background-color: #FFFFFF;
+  color: #92400E;
+  border: 1px solid #D97706;
+  border-radius: 10px;
+  padding: 0.42rem 0.72rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.lineup-draft-banner__discard-btn:hover {
+  background-color: #D97706;
+  color: #FFFFFF;
+}

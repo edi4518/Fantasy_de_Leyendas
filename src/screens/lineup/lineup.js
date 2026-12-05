@@ -123,6 +123,7 @@ import { squadService } from '../../services/squad-service.js';
 // Estado local de la pantalla
 let activeSquad = null;
 let selectedSlot = null; // { type: 'starter' | 'reserve', index: number }
+let squadCooldowns = squadService.getCooldownsCache();
 
 
 // Variable para saber qué slot se está gestionando en el modal de acción
@@ -134,6 +135,23 @@ let activeActionSlotIndex = null;
 export function persistActiveSquad({ allowEmpty = false } = {}) {
   if (!activeSquad) return;
   try {
+    const players = Array.isArray(activeSquad.players) ? activeSquad.players : [];
+    const realPlayersCount = players.filter(Boolean).length;
+
+    // El backend exige exactamente 10 jugadores (6 titulares + 4 suplentes) en POST /api/squads/save.
+    // Si la plantilla está incompleta (ej. 9/10 tras liberar un cupo), persistimos un borrador explícito
+    // para que Mercado lo respete hasta fichar el reemplazo.
+    if (realPlayersCount < 10) {
+      if (realPlayersCount > 0 || allowEmpty) {
+        squadService.saveDraftSquad(activeSquad);
+      } else {
+        localStorage.setItem('fantasy_active_squad', JSON.stringify(activeSquad));
+        window.dispatchEvent(new CustomEvent('fantasy:squad-updated', { detail: activeSquad }));
+      }
+      console.debug(`[Lineup] Borrador pendiente guardado (${realPlayersCount}/10); sincronización con backend diferida hasta completar 10 jugadores.`);
+      return;
+    }
+
     localStorage.setItem('fantasy_active_squad', JSON.stringify(activeSquad));
     window.dispatchEvent(new CustomEvent('fantasy:squad-updated', { detail: activeSquad }));
     let currentUserId = null;
@@ -142,20 +160,16 @@ export function persistActiveSquad({ allowEmpty = false } = {}) {
       if (userObj && userObj.id) currentUserId = Number(userObj.id);
     } catch (_) {}
 
-    // Salvaguarda: NUNCA enviar al backend una plantilla vacía para evitar destruir inventario en BD
-    const hasAnyRealPlayer = Array.isArray(activeSquad.players) && activeSquad.players.some(Boolean);
-    // Solo se sincroniza una plantilla vacía si fue el propio usuario quien vendió a todos (allowEmpty)
-    if (!hasAnyRealPlayer && !allowEmpty) {
-      console.debug('[Lineup] Sincronización con backend omitida (plantilla sin jugadores).');
-      return;
-    }
-
     squadService.saveSquad({
       formation: activeSquad.formation || '1-2-2-1',
       players: activeSquad.players || [],
       name: activeSquad.name || undefined,
       user_id: currentUserId,
       allow_empty: allowEmpty
+    }).then((res) => {
+      if (res && res.cooldowns) {
+        squadCooldowns = res.cooldowns;
+      }
     }).catch((err) => {
       console.debug('[Lineup] Sincronización automática con backend omitida:', err.message);
     });
@@ -188,11 +202,15 @@ export async function syncSquadWithDatabase() {
     }
 
     // Sincronizar o recuperar plantilla remota de MySQL (/api/squads/my-squad)
+    const pendingDraft = squadService.getDraftSquad();
     const hasLocalPlayers = Array.isArray(activeSquad?.players) && activeSquad.players.some(Boolean);
     try {
       const remoteSquad = await squadService.getMySquad();
+      if (remoteSquad && remoteSquad.cooldowns) {
+        squadCooldowns = remoteSquad.cooldowns;
+      }
       if (remoteSquad && Array.isArray(remoteSquad.players) && remoteSquad.players.some(Boolean)) {
-        if (!hasLocalPlayers) {
+        if (!hasLocalPlayers && !pendingDraft) {
           activeSquad = {
             name: remoteSquad.name || activeSquad.name || 'Tu Equipo',
             formation: remoteSquad.formation || activeSquad.formation || '1-2-2-1',
@@ -204,22 +222,39 @@ export async function syncSquadWithDatabase() {
           localStorage.setItem('fantasy_active_squad', JSON.stringify(activeSquad));
           renderScreen();
         } else {
-          // Sincronizar estado físico y energía desde el backend oficial
+          // Sincronizar estado físico, energía y metadatos de compra desde el backend oficial sin pisar cupos liberados en borrador
           let energySyncUpdated = false;
           activeSquad.players = activeSquad.players.map((lp) => {
             if (!lp) return lp;
             const rp = remoteSquad.players.find(r => r && (r.id === lp.id || (r.name && lp.name && r.name.toLowerCase() === lp.name.toLowerCase())));
-            if (rp && rp.energia !== undefined && rp.energia !== null && !isNaN(Number(rp.energia))) {
-              const remoteEnergy = Math.max(0, Math.min(100, Math.round(Number(rp.energia))));
-              if (lp.energia !== remoteEnergy) {
-                energySyncUpdated = true;
-                return { ...lp, energia: remoteEnergy, stamina: remoteEnergy };
+            if (rp) {
+              const nextPlayer = { ...lp };
+              if (rp.energia !== undefined && rp.energia !== null && !isNaN(Number(rp.energia))) {
+                const remoteEnergy = Math.max(0, Math.min(100, Math.round(Number(rp.energia))));
+                if (lp.energia !== remoteEnergy) {
+                  energySyncUpdated = true;
+                  nextPlayer.energia = remoteEnergy;
+                  nextPlayer.stamina = remoteEnergy;
+                }
               }
+              if (rp.fecha_compra && lp.fecha_compra !== rp.fecha_compra) {
+                nextPlayer.fecha_compra = rp.fecha_compra;
+                energySyncUpdated = true;
+              }
+              if (rp.adquirido_en && lp.adquirido_en !== rp.adquirido_en) {
+                nextPlayer.adquirido_en = rp.adquirido_en;
+                energySyncUpdated = true;
+              }
+              return nextPlayer;
             }
             return lp;
           });
           if (energySyncUpdated) {
-            localStorage.setItem('fantasy_active_squad', JSON.stringify(activeSquad));
+            if (pendingDraft) {
+              squadService.saveDraftSquad(activeSquad);
+            } else {
+              localStorage.setItem('fantasy_active_squad', JSON.stringify(activeSquad));
+            }
             renderScreen();
           }
         }
@@ -282,10 +317,62 @@ export function initLineup(router) {
   loadActiveSquad();
   setupDropdownEvents();
   setupInfoButton();
+  setupDraftBannerEvents();
   setupActionModalEvents(router);
   setupSaveButton(router);
   renderScreen();
   syncSquadWithDatabase();
+}
+
+function setupDraftBannerEvents() {
+  const discardBtn = document.getElementById('btn-discard-lineup-draft');
+  if (!discardBtn) return;
+  discardBtn.addEventListener('click', async () => {
+    squadService.clearDraftSquad();
+    try {
+      const remoteSquad = await squadService.getMySquad();
+      if (remoteSquad && remoteSquad.cooldowns) {
+        squadCooldowns = remoteSquad.cooldowns;
+      }
+      if (remoteSquad && Array.isArray(remoteSquad.players) && remoteSquad.players.some(Boolean)) {
+        activeSquad = {
+          name: remoteSquad.name || 'Tu Equipo',
+          formation: isValidFormation(remoteSquad.formation) ? remoteSquad.formation : '1-2-2-1',
+          players: [...remoteSquad.players]
+        };
+        while (activeSquad.players.length < 10) activeSquad.players.push(null);
+        if (activeSquad.players.length > 10) activeSquad.players = activeSquad.players.slice(0, 10);
+        localStorage.setItem('fantasy_active_squad', JSON.stringify(activeSquad));
+        window.dispatchEvent(new CustomEvent('fantasy:squad-updated', { detail: activeSquad }));
+      }
+      selectedSlot = null;
+      renderScreen();
+      showToast('Cambios pendientes descartados. Plantilla sincronizada con el servidor.');
+    } catch (_) {
+      showToast('No se pudo resincronizar la plantilla con el servidor.');
+    }
+  });
+}
+
+function renderDraftBanner() {
+  const banner = document.getElementById('lineup-draft-banner');
+  const textEl = document.getElementById('lineup-draft-banner-text');
+  if (!banner || !textEl) return;
+
+  const squadPlayers = (activeSquad?.players || []).filter(Boolean);
+  const missingCount = Math.max(0, 10 - squadPlayers.length);
+  const hasPending = squadService.hasPendingDraft();
+
+  if (hasPending && missingCount > 0) {
+    const slotLabel = missingCount === 1 ? '1 puesto libre' : `${missingCount} puestos libres`;
+    textEl.textContent = `Tenés ${slotLabel} por cubrir (${squadPlayers.length}/10). Fichá un reemplazo en Mercado y guardá la plantilla para confirmar la venta.`;
+    banner.removeAttribute('hidden');
+  } else if (hasPending) {
+    textEl.textContent = 'Tenés cambios pendientes sin guardar en el servidor. Confirmá la alineación o descartá los cambios.';
+    banner.removeAttribute('hidden');
+  } else {
+    banner.setAttribute('hidden', '');
+  }
 }
 
 
@@ -294,6 +381,18 @@ export function initLineup(router) {
  */
 function loadActiveSquad() {
   try {
+    const draft = squadService.getDraftSquad();
+    if (draft && draft.squad && Array.isArray(draft.squad.players)) {
+      activeSquad = {
+        name: draft.squad.name || 'Tu Equipo',
+        formation: isValidFormation(draft.squad.formation) ? draft.squad.formation : '1-2-2-1',
+        players: [...draft.squad.players]
+      };
+      while (activeSquad.players.length < 10) activeSquad.players.push(null);
+      if (activeSquad.players.length > 10) activeSquad.players = activeSquad.players.slice(0, 10);
+      return;
+    }
+
     const raw = localStorage.getItem('fantasy_active_squad');
     if (raw) {
       const parsed = JSON.parse(raw);
@@ -404,6 +503,7 @@ export function resetToBalancedSquad() {
  * Renderiza todos los elementos reactivos de la pantalla
  */
 function renderScreen() {
+  renderDraftBanner();
   renderFormationDropdown();
   renderPitchPlayers();
   renderReserves();
@@ -818,6 +918,28 @@ function openPlayerActionModal(slotIndex) {
     }
   }
 
+  // Verificar cooldown de 24 hs para deshabilitar visualmente el botón de venta
+  const sellBtn = document.getElementById('btn-action-sell');
+  if (sellBtn) {
+    const cd = squadService.getPlayerCooldownInfo(player, squadCooldowns);
+    const labelSpan = sellBtn.querySelector('span');
+    if (cd.isBlocked) {
+      sellBtn.classList.add('is-disabled');
+      sellBtn.setAttribute('aria-disabled', 'true');
+      sellBtn.dataset.cooldownBlocked = 'true';
+      sellBtn.dataset.cooldownRemaining = cd.formatted;
+      sellBtn.title = `No puedes vender a ${player.name} todavía. Cooldown de 24 hs activo (restan ${cd.shortLabel}).`;
+      if (labelSpan) labelSpan.textContent = `🔒 Bloqueado (${cd.shortLabel})`;
+    } else {
+      sellBtn.classList.remove('is-disabled');
+      sellBtn.removeAttribute('aria-disabled');
+      delete sellBtn.dataset.cooldownBlocked;
+      delete sellBtn.dataset.cooldownRemaining;
+      sellBtn.title = 'Vender / Liberar al mercado';
+      if (labelSpan) labelSpan.textContent = 'Vender / Liberar al Mercado';
+    }
+  }
+
   if (backdrop && sheet) {
     setLineupModalLayerActive(true);
     backdrop.removeAttribute('hidden');
@@ -995,16 +1117,23 @@ function setupActionModalEvents(router) {
       const player = activeSquad.players[activeActionSlotIndex];
       const playerName = player?.name || 'Jugador';
 
-      // Quitar de la plantilla
+      // Validar cooldown de 24 hs antes de liberar al jugador
+      const cd = squadService.getPlayerCooldownInfo(player, squadCooldowns);
+      if (cd.isBlocked) {
+        showToast(`⏳ No puedes vender a ${playerName} todavía. Cooldown de 24 hs activo (restan ${cd.formatted}).`);
+        return;
+      }
+
+      // Quitar de la plantilla y guardar borrador pendiente hasta fichar reemplazo en Mercado
       activeSquad.players[activeActionSlotIndex] = null;
       selectedSlot = null;
 
-      // Persistir de inmediato (si era el último jugador, se vacía también el backend)
       persistActiveSquad({ allowEmpty: true });
 
+      const remainingCount = (activeSquad.players || []).filter(Boolean).length;
       closePlayerActionModal();
       renderScreen();
-      showToast(`¡${playerName} vendido al mercado! Puesto libre para fichar una nueva leyenda.`);
+      showToast(`${playerName} liberado (${remainingCount}/10). Ve a Mercado para fichar un reemplazo y confirmar la venta.`);
     });
   }
 
