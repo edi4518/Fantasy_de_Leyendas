@@ -116,10 +116,10 @@ def test_cooldown_remaining_handles_naive_and_aware_utc_datetimes():
     assert _get_cooldown_remaining_seconds(None) == 0
 
 
-def test_replace_player_activates_24h_cooldown_and_blocks_repurchase_with_400(cooldown_env):
+def test_purchase_and_sale_24h_cooldowns_block_with_400_and_unlock_after_24h(cooldown_env):
     client, SessionLocal, user_id, headers = cooldown_env
 
-    # 1. Guardar plantilla inicial 1..10
+    # 1. Guardar plantilla inicial 1..10 (fecha_compra = ahora UTC)
     r1 = client.post(
         "/api/squads/save",
         json={"formation": "1-2-2-1", "players": [{"id": i} for i in range(1, 11)]},
@@ -127,8 +127,30 @@ def test_replace_player_activates_24h_cooldown_and_blocks_repurchase_with_400(co
     )
     assert r1.status_code == 200, r1.text
     assert r1.json()["cooldowns"] == {}
+    first_player = r1.json()["squad"]["players"][0]
+    assert first_player["fecha_compra"] is not None
+    assert first_player["venta_bloqueada"] is True
+    assert first_player["venta_segundos_restantes"] > 0
 
-    # 2. Reemplazar jugador 10 por jugador 11 (venta confirmada de jugador 10)
+    # 2. Intentar vender/reemplazar jugador 10 antes de 24 hs desde su compra -> 400 Bad Request
+    r_block_sell = client.post(
+        "/api/squads/save",
+        json={"formation": "1-2-2-1", "players": [{"id": i} for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 11]]},
+        headers=headers,
+    )
+    assert r_block_sell.status_code == 400
+    sell_detail = r_block_sell.json()["detail"]
+    assert "Leyenda 10" in sell_detail
+    assert "24 hs" in sell_detail
+
+    # 3. Simular que pasaron 25 hs desde la compra de jugador 10 (naive UTC como TiDB Cloud)
+    with SessionLocal() as db:
+        up10 = db.query(UserPlayer).filter(UserPlayer.user_id == user_id, UserPlayer.player_id == 10).first()
+        assert up10 is not None
+        up10.adquirido_en = (datetime.now(timezone.utc) - timedelta(hours=25)).replace(tzinfo=None)
+        db.commit()
+
+    # 4. Ahora sí permite vender/reemplazar jugador 10 por jugador 11 (200 OK) y activa cooldown de recompra
     r2 = client.post(
         "/api/squads/save",
         json={"formation": "1-2-2-1", "players": [{"id": i} for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 11]]},
@@ -140,23 +162,30 @@ def test_replace_player_activates_24h_cooldown_and_blocks_repurchase_with_400(co
     assert 0 < cd_map["10"]["segundos_restantes"] <= COOLDOWN_SECONDS
     assert cd_map["10"]["tiempo_restante"]
 
-    # 3. GET /api/squads/my-squad devuelve el mismo cooldown activo para jugador 10
+    # 5. GET /api/squads/my-squad devuelve el cooldown activo de recompra para jugador 10
     r_my = client.get("/api/squads/my-squad", headers=headers)
     assert r_my.status_code == 200
     assert "10" in r_my.json()["cooldowns"]
 
-    # 4. Intentar recomprar jugador 10 antes de las 24 hs -> 400 con nombre y tiempo restante
-    r_block = client.post(
+    # 6. Simular que pasaron 25 hs desde la compra de jugador 11 para poder intentar recomprar a 10
+    with SessionLocal() as db:
+        up11 = db.query(UserPlayer).filter(UserPlayer.user_id == user_id, UserPlayer.player_id == 11).first()
+        assert up11 is not None
+        up11.adquirido_en = (datetime.now(timezone.utc) - timedelta(hours=25)).replace(tzinfo=None)
+        db.commit()
+
+    # 7. Intentar recomprar jugador 10 antes de 24 hs tras haberlo vendido -> 400 con nombre y tiempo restante
+    r_block_buy = client.post(
         "/api/squads/save",
         json={"formation": "1-2-2-1", "players": [{"id": i} for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]]},
         headers=headers,
     )
-    assert r_block.status_code == 400
-    detail = r_block.json()["detail"]
-    assert "Leyenda 10" in detail
-    assert "24 hs" in detail
+    assert r_block_buy.status_code == 400
+    buy_detail = r_block_buy.json()["detail"]
+    assert "Leyenda 10" in buy_detail
+    assert "24 hs" in buy_detail
 
-    # 5. Simular paso de 25 horas (naive UTC como TiDB) -> permite recomprar y restaura energía a 100
+    # 8. Simular paso de 25 horas desde la venta de 10 (naive UTC como TiDB) -> permite recomprar y restaura energía a 100
     with SessionLocal() as db:
         up10 = db.query(UserPlayer).filter(UserPlayer.user_id == user_id, UserPlayer.player_id == 10).first()
         assert up10 is not None
@@ -174,3 +203,4 @@ def test_replace_player_activates_24h_cooldown_and_blocks_repurchase_with_400(co
     assert "10" not in r_ok.json()["cooldowns"]
     player10 = next(p for p in r_ok.json()["squad"]["players"] if p["id"] == 10)
     assert player10["energia"] == 100
+    assert player10["venta_bloqueada"] is True

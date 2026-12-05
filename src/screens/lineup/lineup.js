@@ -364,11 +364,10 @@ function renderDraftBanner() {
   const hasPending = squadService.hasPendingDraft();
 
   if (hasPending && missingCount > 0) {
-    const slotLabel = missingCount === 1 ? '1 puesto libre' : `${missingCount} puestos libres`;
-    textEl.textContent = `Tenés ${slotLabel} por cubrir (${squadPlayers.length}/10). Fichá un reemplazo en Mercado y guardá la plantilla para confirmar la venta.`;
+    textEl.textContent = `Tenés cambios sin guardar (${squadPlayers.length}/10 jugadores). Completá los 10 jugadores en Mercado y confirmá la plantilla para aplicar las ventas y fichajes en el servidor.`;
     banner.removeAttribute('hidden');
   } else if (hasPending) {
-    textEl.textContent = 'Tenés cambios pendientes sin guardar en el servidor. Confirmá la alineación o descartá los cambios.';
+    textEl.textContent = 'Tenés cambios sin guardar (10/10 jugadores). Tocá "Confirmar Alineación" para aplicarlos en el servidor o descartá los cambios.';
     banner.removeAttribute('hidden');
   } else {
     banner.setAttribute('hidden', '');
@@ -1124,11 +1123,11 @@ function setupActionModalEvents(router) {
         return;
       }
 
-      // Quitar de la plantilla y guardar borrador pendiente hasta fichar reemplazo en Mercado
+      // Quitar de la plantilla y guardar borrador persistente con el ID vendido para bloquear recompra en Mercado
       activeSquad.players[activeActionSlotIndex] = null;
       selectedSlot = null;
 
-      persistActiveSquad({ allowEmpty: true });
+      squadService.recordDraftSale(activeSquad, player?.id);
 
       const remainingCount = (activeSquad.players || []).filter(Boolean).length;
       closePlayerActionModal();

@@ -154,8 +154,16 @@ def calculate_realistic_rating(partidos: int, goles: int, mvps: int, base_rating
     return round(val, 1)
 
 
+def _serialize_datetime_utc(dt: Optional[datetime]) -> Optional[str]:
+    """Serializa un datetime naive/aware en formato ISO-8601 UTC."""
+    if not dt:
+        return None
+    aware = dt.replace(tzinfo=timezone.utc) if getattr(dt, "tzinfo", None) is None else dt.astimezone(timezone.utc)
+    return aware.isoformat()
+
+
 def _serialize_player(p: Player, up: Optional[UserPlayer] = None) -> Dict[str, Any]:
-    """Serializa un objeto Player fusionando su estado físico (energia) y estadísticas en el club desde UserPlayer."""
+    """Serializa un objeto Player fusionando su estado físico (energia), fecha de compra y estadísticas en el club desde UserPlayer."""
     raw_rating = float(up.rating_promedio if up and up.rating_promedio is not None else 0.0)
     if up and (up.partidos_club or 0) > 0 and (raw_rating < 4.0 or raw_rating > 10.0):
         raw_rating = calculate_realistic_rating(
@@ -165,6 +173,9 @@ def _serialize_player(p: Player, up: Optional[UserPlayer] = None) -> Dict[str, A
             int(p.rating_general or p.media_juego or 75)
         )
         up.rating_promedio = raw_rating
+
+    adquirido_iso = _serialize_datetime_utc(up.adquirido_en) if up else None
+    sell_rem_sec = _get_cooldown_remaining_seconds(up.adquirido_en) if (up and getattr(up, "en_club", True)) else 0
 
     return {
         "id": p.id,
@@ -178,6 +189,10 @@ def _serialize_player(p: Player, up: Optional[UserPlayer] = None) -> Dict[str, A
         "precio": float(p.precio or 0.0),
         "price": float(p.precio or 0.0),
         "precio_compra": float(up.precio_compra if up else (p.precio or 0.0)),
+        "fecha_compra": adquirido_iso,
+        "adquirido_en": adquirido_iso,
+        "venta_bloqueada": sell_rem_sec > 0,
+        "venta_segundos_restantes": sell_rem_sec,
         "rating_general": int(p.rating_general or p.media_juego or 75),
         "media_juego": int(p.media_juego or p.rating_general or 75),
         "rating_ataque": int(p.rating_ataque or 0),
@@ -407,12 +422,25 @@ def save_squad(
             for pid, up in list(existing_by_pid.items()):
                 if pid not in seen_player_ids:
                     if getattr(up, "en_club", True):
+                        sell_rem_sec = _get_cooldown_remaining_seconds(up.adquirido_en)
+                        if sell_rem_sec > 0:
+                            sold_player = db.query(Player).filter(Player.id == pid).first()
+                            sold_name = sold_player.nombre if sold_player else f"Jugador #{pid}"
+                            time_str = _format_cooldown_duration(sell_rem_sec)
+                            raise HTTPException(
+                                status_code=status.HTTP_400_BAD_REQUEST,
+                                detail=(
+                                    f"No puedes vender ni reemplazar a {sold_name} todavía. "
+                                    f"Debes esperar 24 hs tras haberlo fichado (restan aprox. {time_str})."
+                                ),
+                            )
                         up.en_club = False
                         up.vendido_en = datetime.now(timezone.utc)
                         up.partidos_cooldown = 0
             db.flush()
 
             # Insertar o reactivar cada jugador fichado en 'user_players' y vincularlo en 'plantilla_jugadores'
+            now_utc = datetime.now(timezone.utc)
             for slot_idx, player_db, es_titular in validated.entries:
                 up = existing_by_pid.get(player_db.id)
                 if not up:
@@ -423,6 +451,7 @@ def save_squad(
                         energia=100,
                         en_club=True,
                         vendido_en=None,
+                        adquirido_en=now_utc,
                         partidos_cooldown=0,
                     )
                     db.add(up)
@@ -439,6 +468,7 @@ def save_squad(
                             )
                         up.en_club = True
                         up.vendido_en = None
+                        up.adquirido_en = now_utc
                         up.partidos_cooldown = 0
                         up.energia = 100
                         up.precio_compra = float(player_db.precio or 0.0)

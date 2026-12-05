@@ -3,7 +3,7 @@
  * Ciclo de vida optimizado para auto-actualización inmediata y sin interferencia de caché en APIs.
  */
 
-const SW_VERSION = '1.3.1';
+const SW_VERSION = '1.3.2';
 
 self.addEventListener('install', () => {
   // Forzar activación inmediata del nuevo service worker sin esperar a que se cierren pestañas

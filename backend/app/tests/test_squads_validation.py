@@ -122,12 +122,14 @@ def test_save_valid_6_plus_4_squad_under_budget_and_exact_150m(validation_env):
     assert resp_under.json()["squad"]["costo_total"] == 145.0
     assert resp_under.json()["squad"]["presupuesto_disponible"] == 5.0
 
-    # 2. Costo exacto 150.00M (10 * 15.00)
+    # 2. Costo exacto 150.00M (10 * 15.00) con un segundo mánager (sin violar cooldown de 24h tras compra)
+    user_exact_id, token_exact = _create_manager(session_factory, email="exact150@leyendas.test")
+    headers_exact = {"Authorization": f"Bearer {token_exact}"}
     exact_ids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     resp_exact = client.post(
         "/api/squads/save",
         json={"formation": "1-3-1-1", "players": [{"id": pid} for pid in exact_ids]},
-        headers=headers,
+        headers=headers_exact,
     )
     assert resp_exact.status_code == 200, resp_exact.text
     assert resp_exact.json()["squad"]["costo_total"] == 150.0
@@ -135,9 +137,9 @@ def test_save_valid_6_plus_4_squad_under_budget_and_exact_150m(validation_env):
 
     db = session_factory()
     try:
-        user = db.query(User).filter(User.id == user_id).first()
+        user = db.query(User).filter(User.id == user_exact_id).first()
         assert user.presupuesto == 0.0
-        pl = db.query(Plantilla).filter(Plantilla.user_id == user_id).first()
+        pl = db.query(Plantilla).filter(Plantilla.user_id == user_exact_id).first()
         pjs = db.query(PlantillaJugador).filter(PlantillaJugador.plantilla_id == pl.id).all()
         assert len(pjs) == 10
         assert sum(1 for pj in pjs if pj.es_titular) == 6
@@ -284,14 +286,14 @@ def test_concurrent_saves_never_exceed_150m_or_corrupt_squad(tmp_path):
         user_id, token = _create_manager(TestingSessionLocal)
         headers = {"Authorization": f"Bearer {token}"}
 
-        # Tres peticiones concurrentes:
-        # - A: válida 145.00M (jugadores 1..9 + 12)
+        # Tres peticiones concurrentes del mismo mánager:
+        # - A: válida 145.00M (jugadores 1..9 + 12, formación 1-2-2-1)
         # - B: excede presupuesto 150.01M (jugadores 1..9 + 11) -> debe rechazarse 400
-        # - C: válida 140.00M (jugadores 1..8 + 12, 13)
+        # - C: válida 145.00M (mismos 10 jugadores 1..9 + 12 con cambio de formación 1-2-1-2)
         payloads = [
             {"formation": "1-2-2-1", "players": [{"id": pid} for pid in [1, 2, 3, 4, 5, 6, 7, 8, 9, 12]]},
             {"formation": "1-2-2-1", "players": [{"id": pid} for pid in [1, 2, 3, 4, 5, 6, 7, 8, 9, 11]]},
-            {"formation": "1-2-1-2", "players": [{"id": pid} for pid in [1, 2, 3, 4, 5, 6, 7, 8, 12, 13]]},
+            {"formation": "1-2-1-2", "players": [{"id": pid} for pid in [1, 2, 3, 4, 5, 6, 7, 8, 9, 12]]},
         ]
 
         def _call(body):

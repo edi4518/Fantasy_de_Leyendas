@@ -129,9 +129,11 @@ async function initMarketController(container, router) {
     try {
       const pendingDraft = squadService.getDraftSquad();
       const remoteRes = await squadService.getMySquad();
-      if (remoteRes && remoteRes.cooldowns) {
-        cooldownPlayers = remoteRes.cooldowns;
-      }
+      const draftSoldCooldowns = squadService.getDraftSoldCooldowns();
+      cooldownPlayers = {
+        ...(remoteRes && remoteRes.cooldowns ? remoteRes.cooldowns : {}),
+        ...draftSoldCooldowns
+      };
 
       if (pendingDraft && pendingDraft.squad && Array.isArray(pendingDraft.squad.players)) {
         // Respetar el borrador pendiente (ej. 9/10 tras liberar un cupo en Alineación o Mercado)
@@ -588,11 +590,10 @@ async function initMarketController(container, router) {
     const hasPending = squadService.hasPendingDraft();
 
     if (hasPending && missingCount > 0) {
-      const slotLabel = missingCount === 1 ? '1 puesto libre' : `${missingCount} puestos libres`;
-      draftBannerTextEl.textContent = `Tenés ${slotLabel} por cubrir (${squadPlayers.length}/10). Fichá un reemplazo y guardá la plantilla para confirmar la venta.`;
+      draftBannerTextEl.textContent = `Tenés cambios sin guardar (${squadPlayers.length}/10 jugadores). Completá los 10 jugadores y guardá la plantilla para aplicar las ventas y fichajes en el servidor.`;
       draftBannerEl.removeAttribute('hidden');
     } else if (hasPending) {
-      draftBannerTextEl.textContent = 'Tenés cambios pendientes sin confirmar en el servidor. Guardá la plantilla o descartá los cambios.';
+      draftBannerTextEl.textContent = 'Tenés cambios sin guardar (10/10 jugadores). Guardá la plantilla para aplicarlos en el servidor o descartá los cambios.';
       draftBannerEl.removeAttribute('hidden');
     } else {
       draftBannerEl.setAttribute('hidden', '');
@@ -1070,14 +1071,14 @@ async function initMarketController(container, router) {
 
     showSellConfirmModal(player, () => {
       activeSquad.players[playerIndex] = null;
-      // Registrar cooldown de 24 hs localmente para reflejarlo de inmediato en el mercado
+      // Registrar cooldown de 24 hs localmente y persistir el ID vendido en el borrador compartido
       cooldownPlayers[playerId] = {
         player_id: playerId,
         segundos_restantes: 86400,
         horas_restantes: 24,
         energia: player.energia ?? 100
       };
-      persistActiveSquad(activeSquad, { allowEmpty: true });
+      squadService.recordDraftSale(activeSquad, playerId);
 
       const remainingCount = (activeSquad.players || []).filter(Boolean).length;
       selectedForAction.delete(playerId);

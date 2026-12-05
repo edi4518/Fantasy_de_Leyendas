@@ -113,6 +113,10 @@ export const squadService = {
       }
     }
 
+    if (player.venta_segundos_restantes !== undefined && player.venta_segundos_restantes !== null) {
+      remSec = Math.max(remSec, Math.floor(Number(player.venta_segundos_restantes) || 0));
+    }
+
     const purchaseDate = player.fecha_compra || player.adquirido_en || player.purchased_at || null;
     if (purchaseDate) {
       const purchasedMs = parseTimestampMs(purchaseDate);
@@ -137,15 +141,22 @@ export const squadService = {
    * Guarda un borrador local con cambios pendientes (ej. 9/10 tras liberar un cupo en Alineación o Mercado)
    * para evitar que GET /api/squads/my-squad sobreescriba la venta antes de fichar el reemplazo.
    */
-  saveDraftSquad(squad) {
+  saveDraftSquad(squad, { soldPlayerIds = null } = {}) {
     if (!squad || !Array.isArray(squad.players)) return null;
+    const prevDraft = this.getDraftSquad();
+    const mergedSoldIds = Array.isArray(soldPlayerIds)
+      ? Array.from(new Set(soldPlayerIds.map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0)))
+      : (prevDraft?.soldPlayerIds || []);
+
     const normalizedSquad = {
       name: squad.name || 'Tu Equipo',
       formation: squad.formation || '1-2-2-1',
       players: normalizeTenSlots(squad.players)
     };
     const draftPayload = {
+      dirty: true,
       hasPendingChanges: true,
+      soldPlayerIds: mergedSoldIds,
       squad: normalizedSquad,
       updatedAt: Date.now()
     };
@@ -157,16 +168,47 @@ export const squadService = {
     return draftPayload;
   },
 
+  recordDraftSale(squad, soldPlayerId) {
+    const prevDraft = this.getDraftSquad();
+    const prevIds = Array.isArray(prevDraft?.soldPlayerIds) ? prevDraft.soldPlayerIds : [];
+    const nextIds = soldPlayerId ? [...prevIds, Number(soldPlayerId)] : prevIds;
+    return this.saveDraftSquad(squad, { soldPlayerIds: nextIds });
+  },
+
+  getDraftSoldCooldowns() {
+    const draft = this.getDraftSquad();
+    if (!draft || !Array.isArray(draft.soldPlayerIds) || draft.soldPlayerIds.length === 0) {
+      return {};
+    }
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - Number(draft.updatedAt || Date.now())) / 1000));
+    const remSec = Math.max(0, COOLDOWN_24H_SECONDS - elapsedSec);
+    if (remSec <= 0) return {};
+    const result = {};
+    draft.soldPlayerIds.forEach((pid) => {
+      result[pid] = {
+        player_id: pid,
+        segundos_restantes: remSec,
+        horas_restantes: Math.max(1, Math.ceil(remSec / 3600)),
+        tiempo_restante: formatCooldownShort(remSec),
+        energia: 100
+      };
+    });
+    return result;
+  },
+
   getDraftSquad() {
     try {
       const raw = localStorage.getItem(DRAFT_SQUAD_STORAGE_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw);
-      if (!parsed || parsed.hasPendingChanges !== true || !parsed.squad || !Array.isArray(parsed.squad.players)) {
+      const isDirty = parsed && (parsed.dirty === true || parsed.hasPendingChanges === true);
+      if (!isDirty || !parsed.squad || !Array.isArray(parsed.squad.players)) {
         return null;
       }
       return {
+        dirty: true,
         hasPendingChanges: true,
+        soldPlayerIds: Array.isArray(parsed.soldPlayerIds) ? parsed.soldPlayerIds.map(Number).filter(Boolean) : [],
         squad: {
           name: parsed.squad.name || 'Tu Equipo',
           formation: parsed.squad.formation || '1-2-2-1',
